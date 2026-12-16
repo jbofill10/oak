@@ -14,6 +14,16 @@ const STATUS: Record<string, [tone: string, label: string]> = {
   disabled: ['off', 'turned off'],
 };
 
+/** A harness's reason as it reads on a line of its own: some end in a colon with nothing after it. */
+const tidy = (reason: string) => reason.replace(/[\s:]+$/, '');
+
+/** What did not happen, for the line that says why. */
+function undone(action: McpAction): string {
+  if (action.op === 'reconnect') return `${action.server} did not reconnect`;
+  if (action.op === 'toggle') return `${action.server} could not be turned ${action.enabled ? 'on' : 'off'}`;
+  return 'The servers could not be read';
+}
+
 /** How often servers that are still connecting are looked at again, and how many times. */
 const AGAIN_MS = 1500;
 const AGAIN_TIMES = 20;
@@ -61,7 +71,7 @@ function Server(props: { server: McpServerState; busy: boolean; frozen: boolean;
           {off ? 'Turn on' : 'Turn off'}
         </button>
       </div>
-      {server.error && <div className="mcp-error">{server.error}</div>}
+      {server.error && <div className="mcp-error">{tidy(server.error)}</div>}
       {server.status === 'needs-auth' && (
         <div className="mcp-hint">Sign in to it from a terminal (the harness's own /mcp there), then reconnect it here.</div>
       )}
@@ -102,7 +112,7 @@ export function McpDialog({ sessionId }: { sessionId: string }) {
           (answer) => {
             if (!here.current) return;
             setServers(answer.servers);
-            setError(answer.error && action.op !== 'list' ? `${action.server}: ${answer.error}` : null);
+            setError(answer.error ? `${undone(action)}: ${tidy(answer.error)}` : null);
           },
           (e) => here.current && setError(typeof e === 'string' ? e : ((e as Error)?.message ?? String(e))),
         )

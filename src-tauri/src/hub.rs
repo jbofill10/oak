@@ -3552,28 +3552,35 @@ impl Hub {
     /// turned on), or one started before its folder was trusted, which does
     /// not see that it is now. The prompt then starts a harness that resumes
     /// the conversation as it should run now. Only between turns: one at
-    /// work keeps what it started with until it is done. True when one was
-    /// put to sleep.
+    /// work keeps what it started with until it is done. One that is being
+    /// put to sleep already, by the user or to start again, takes no prompt
+    /// either: it is waited for, so the prompt goes to the harness that
+    /// comes after it and not to one on its way out. True when one was put
+    /// to sleep here.
     async fn retire_stale(self: &Arc<Self>, id: &str) -> bool {
         // One that outlived the last Oak is attached to first, to learn how it was started.
         if self.reattach_now(id).await.is_err() {
             return false;
         }
         let live = self.live(id);
-        let run = {
+        let (ending, run) = {
             let inner = live.inner.lock().await;
             let Some(proc) = inner.proc.as_ref() else { return false };
-            if inner.stopping || inner.turn.is_some() || !inner.pending.is_empty() || inner.background > 0 {
-                return false;
+            if !inner.stopping {
+                if inner.turn.is_some() || !inner.pending.is_empty() || inner.background > 0 {
+                    return false;
+                }
+                let Ok(machine) = self.session_machine(id) else { return false };
+                let brain_as_set = inner.brain_on == self.brain_server(id, &machine, proc.harness.tools_in_band()).is_some();
+                if brain_as_set && !inner.restart {
+                    return false;
+                }
             }
-            let Ok(machine) = self.session_machine(id) else { return false };
-            let brain_as_set = inner.brain_on == self.brain_server(id, &machine, proc.harness.tools_in_band()).is_some();
-            if brain_as_set && !inner.restart {
-                return false;
-            }
-            inner.run.as_ref().map(|kept| kept.run.clone())
+            (inner.stopping, inner.run.as_ref().map(|kept| kept.run.clone()))
         };
-        self.stop(id).await;
+        if !ending {
+            self.stop(id).await;
+        }
         // `stop` kills what is still there after 4 s, and its end takes a moment to be heard.
         for _ in 0..100 {
             if live.inner.lock().await.proc.is_none() {
@@ -3582,11 +3589,16 @@ impl Hub {
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
         // The next harness starts in the same directory, so clear it away now
-        // rather than leave it to the removal that ending started.
+        // rather than leave it to the removal that ending started. Under the
+        // conversation's lock, and not once that harness is there: a prompt
+        // that came meanwhile may have started it.
         if let Some(run) = run {
-            run.remove().await;
+            let inner = live.inner.lock().await;
+            if inner.proc.is_none() {
+                run.remove().await;
+            }
         }
-        true
+        !ending
     }
 
     /// Start a conversation's harness again if it is idle and should not go
@@ -4595,6 +4607,37 @@ done
         assert_eq!(lines.len(), 3, "{lines:?}");
         assert!(lines[2].contains("--mcp-config="), "{}", lines[2]);
         assert_eq!(log().matches("\"moment\":\"start\"").count(), 2);
+
+        hub.stop(&id).await;
+        until("its run is cleared away", || !data.join(RUNS).join(&id).exists()).await;
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_prompt_sent_while_the_harness_is_put_to_sleep_goes_to_the_next_one() {
+        let tmp = std::env::temp_dir().join(format!("oak-sleep-send-{}", new_id()));
+        let data = fake_store(&tmp);
+        let quiet: Emit = Arc::new(|_: &str, _: Value| {});
+        let hub = Hub::new(quiet, Store::load(data.clone()));
+        let request = serde_json::from_value(json!({ "project_id": "p", "client_id": "fake" })).unwrap();
+        let id = hub.create_session(request).await.unwrap().id;
+        let log_path = data.join("sessions").join(format!("{id}.jsonl"));
+        let log = || std::fs::read_to_string(&log_path).unwrap_or_default();
+        let turns = || log().matches("\"type\":\"turn_end\"").count();
+        let starts = || std::fs::read_to_string(tmp.join("fake-claude.args")).unwrap_or_default();
+
+        hub.send(&id, "one".into()).await.unwrap();
+        until("the first turn ends", || turns() == 1).await;
+        // Put to sleep, and prompted before it is gone: the harness on its way out is not the one to ask.
+        hub.stop(&id).await;
+        hub.send(&id, "two".into()).await.unwrap();
+        until("the second turn ends", || turns() == 2).await;
+        let text = log();
+        assert!(!text.contains("\"aborted\":true"), "{text}");
+        assert_eq!(text.matches("\"state\":\"started\"").count(), 2, "{text}");
+        let lines: Vec<String> = starts().lines().map(str::to_string).collect();
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[1].contains("--resume fake-conversation"), "{}", lines[1]);
 
         hub.stop(&id).await;
         until("its run is cleared away", || !data.join(RUNS).join(&id).exists()).await;
