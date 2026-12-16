@@ -30,6 +30,7 @@ mod stage;
 mod store;
 mod summary;
 mod touched;
+mod trust;
 mod util;
 
 #[cfg(feature = "desktop")]

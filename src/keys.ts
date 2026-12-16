@@ -715,7 +715,11 @@ function activeStatus() {
   const s = useStore.getState();
   return s.activeId ? s.statuses[s.activeId] : undefined;
 }
-const prompting = () => (activeStatus()?.pending.length ?? 0) > 0;
+/** A request of the agent waits, or the question of trusting the folder does. */
+const prompting = () => {
+  const s = useStore.getState();
+  return (activeStatus()?.pending.length ?? 0) > 0 || (!!s.activeId && s.views[s.activeId]?.trust?.state === 'asked');
+};
 const working = () => ['running', 'awaiting'].includes(activeStatus()?.state ?? '');
 
 export const BINDS: Bind[] = [
@@ -798,12 +802,12 @@ export const BINDS: Bind[] = [
   {
     keys: ['y', 'n'],
     when: 'chat',
-    label: 'Allow / deny the request that is waiting',
+    label: 'Allow / deny the request that is waiting, or trust the folder or not',
     bar: 'allow / deny',
     button: true,
     show: prompting,
     dock: true,
-    each: ['Allow the request that is waiting', 'Deny the request that is waiting'],
+    each: ['Allow the request that is waiting, or trust the folder', 'Deny the request that is waiting, or leave the folder untrusted'],
   },
   { keys: ['H', 'L'], when: 'chat', label: 'Previous / next tab', bar: 'tabs', run: [() => stepTab(-1), () => stepTab(1)], show: manyTabs },
   { keys: ['x'], when: 'chat', label: 'Close this tab: archive it, keeping everything', button: true },

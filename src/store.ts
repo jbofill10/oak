@@ -93,6 +93,8 @@ export type Dialog =
   /** `commands` opens it on the list of commands instead of the sessions. */
   | { type: 'search'; commands?: boolean }
   | { type: 'keys' }
+  /** The MCP servers of a conversation: how each stands, and what can be done about it. */
+  | { type: 'mcp'; sessionId: string }
   | {
       type: 'confirm';
       title: string;

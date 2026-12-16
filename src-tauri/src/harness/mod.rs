@@ -171,6 +171,42 @@ pub enum Signal {
     Cost(f64),
     /// A tool call says what stage of the work the agent is in (`stage::of_call`).
     Doing(&'static str),
+    /// The harness left out part of the folder's setup, `held`, because the
+    /// user has not told it they trust the folder. `directory` is the folder
+    /// it keeps that trust for, when it names one.
+    Untrusted { directory: Option<String>, held: String },
+    /// The harness answered a request made for the interface (`Harness::mcp`),
+    /// or refused it and said why.
+    Answer { id: String, answer: Result<Value, String> },
+}
+
+/// What the interface asks about a session's MCP servers.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum McpAction {
+    /// How each of them stands.
+    List,
+    /// Connect again to one that failed or dropped.
+    Reconnect { server: String },
+    /// Turn one on or off for the session.
+    Toggle { server: String, enabled: bool },
+}
+
+/// One MCP server of a session, as its harness reports it. How it is
+/// configured stays with the harness: that can hold tokens.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct McpServerState {
+    pub name: String,
+    /// "connected", "failed", "needs-auth", "pending" or "disabled".
+    pub status: String,
+    /// Why it is not connected, when the harness says.
+    pub error: Option<String>,
+    /// Where it is configured: "project", "user", "local", "claudeai" and so on.
+    pub scope: Option<String>,
+    /// How it is reached: "stdio", "http", "sse".
+    pub transport: Option<String>,
+    /// Its tools by name, while it is connected.
+    pub tools: Vec<String>,
 }
 
 /// What a request that waits for the user asks of them.
@@ -264,6 +300,20 @@ pub trait Harness: Send + Sync {
     fn tools_reply(&mut self, _request: &Value, _reply: Option<Value>) -> Option<Value> {
         None
     }
+    /// Read a line the harness wrote beside its protocol, on its stderr. Oak
+    /// may hear the last of them again when it attaches to the harness anew.
+    fn heard(&mut self, _line: &str) -> Vec<Signal> {
+        Vec::new()
+    }
+    /// A request about the session's MCP servers, with the id its answer
+    /// comes back under (`Signal::Answer`). None when the harness has none.
+    fn mcp(&mut self, _action: &McpAction) -> Option<(String, Value)> {
+        None
+    }
+    /// The servers in the answer to `McpAction::List`, Oak's own left out.
+    fn mcp_servers(&self, _answer: &Value) -> Vec<McpServerState> {
+        Vec::new()
+    }
 }
 
 /// A one-off question for a harness, asked outside any conversation.
@@ -293,20 +343,40 @@ pub struct Asking {
 /// Ask the client's harness one question and get JSON back. Uses a small,
 /// fast model with no tools; nothing is added to any conversation.
 pub async fn ask(question: &Question<'_>) -> Result<Value> {
-    let Asking { mut command, stdin, answer } = match question.client.kind.as_str() {
+    let asking = match question.client.kind.as_str() {
         "claude" => claude::ask(question)?,
         // Codex reads the schema from a file and writes the answer to one.
         "codex" if question.machine.is_remote() => bail!("codex on a host cannot be asked"),
         "codex" => codex::ask(question)?,
         other => bail!("no adapter for harness kind \"{other}\""),
     };
-    command.current_dir(question.dir);
+    run(asking, question.machine, question.dir).await
+}
+
+/// Have the client's harness record that the user trusts `directory`, the
+/// folder it keeps trust for where a session works in `cwd`. Only after the
+/// user said so when asked about that folder. True when the harness has it
+/// on record now; false when it keeps none for the folder, as Claude Code
+/// does for a home directory.
+pub async fn trust(client: &Client, machine: &Machine, cwd: &Path, directory: &str) -> Result<bool> {
+    let asking = match client.kind.as_str() {
+        "claude" => claude::trust(client, directory)?,
+        other => bail!("{other} keeps no record of trusted folders"),
+    };
+    Ok(run(asking, machine, cwd).await? == Value::Bool(true))
+}
+
+/// Run a harness once, outside any conversation, in `dir` on `machine`, and
+/// read its answer.
+async fn run(asking: Asking, machine: &Machine, dir: &Path) -> Result<Value> {
+    let Asking { mut command, stdin, answer } = asking;
+    command.current_dir(dir);
     // On a host the question waits its turn on the connection, like a git call.
-    let _turn = match question.machine {
+    let _turn = match machine {
         Machine::Remote(remote) => remote.turn().await,
         Machine::Local => None,
     };
-    if let Machine::Remote(remote) = question.machine {
+    if let Machine::Remote(remote) = machine {
         remote.connect().await?;
         command = remote.wrap(&command);
     }

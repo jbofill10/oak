@@ -75,6 +75,13 @@ export function Composer({ session, view, status }: { session: Session; view: Vi
    */
   const submit = (steer = false) => {
     const words = draft.trim();
+    // Over this protocol the harness answers a bare /mcp with a count and a pointer to its
+    // terminal, so Oak shows the servers itself. With arguments the command is the harness's.
+    if (kind === 'claude' && words === '/mcp' && !refs.length) {
+      setDraft(session.id, '');
+      useStore.getState().setDialog({ type: 'mcp', sessionId: session.id });
+      return;
+    }
     const text = withRefs(words, refs);
     if (!text) return;
     setDraft(session.id, '');

@@ -41,6 +41,7 @@ export function commands(): Command[] {
     for (const m of MODES[kind] ?? MODES.claude) {
       add('Session', `Permission mode: ${m.label}`, () => void api.setPermissionMode(tab.id, m.value).catch(s.fail));
     }
+    if (kind === 'claude') add('Session', 'MCP servers', () => s.setDialog({ type: 'mcp', sessionId: tab.id }));
     add('Session', 'Delete this session', () => void s.deleteSession(session));
   }
 

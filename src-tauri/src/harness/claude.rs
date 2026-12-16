@@ -11,7 +11,10 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use tokio::process::Command;
 
-use super::{result_text, Ask, Asking, Harness, McpServer, Moment, Parsed, Question, Signal, SpawnSpec, Spend, Spotted, ToolCall, Usage, Window};
+use super::{
+    result_text, Ask, Asking, Harness, McpAction, McpServer, McpServerState, Moment, Parsed, Question, Signal, SpawnSpec, Spend, Spotted, ToolCall, Usage,
+    Window,
+};
 use crate::artifacts::{shell_paths, Made, Wrote};
 use crate::mcp;
 use crate::stage;
@@ -96,6 +99,79 @@ pub fn ask(question: &Question) -> Result<Asking> {
     })
 }
 
+/// The id of the one request a process started by `trust` is sent.
+const TRUST_ID: &str = "oak-trust";
+
+/// `claude -p` started only to record that the user trusts `directory`. A
+/// host that shows the trust dialog itself says so in `workspaceTrust` of a
+/// process's first `initialize`, and Claude Code writes the record where its
+/// own dialog would; a process that is already running takes no such word,
+/// nor does it see a record made after it started. Safe mode keeps the
+/// folder's hooks, plugins and MCP servers from running for this.
+pub fn trust(client: &Client, directory: &str) -> Result<Asking> {
+    let bin = program(client)?;
+    let mut command = Command::new(bin);
+    command.args([
+        "-p",
+        "--safe-mode",
+        "--strict-mcp-config",
+        "--no-session-persistence",
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+    ]);
+    client_env(&mut command, client);
+    let request = json!({
+        "type": "control_request",
+        "request_id": TRUST_ID,
+        "request": { "subtype": "initialize", "workspaceTrust": { "accepted": true, "directory": directory } },
+    });
+    Ok(Asking {
+        command,
+        stdin: format!("{request}\n"),
+        // An older harness answers without the field: it recorded nothing.
+        answer: Box::new(|stdout| {
+            let answered = |event: &Value| event["type"] == "control_response" && event["response"]["request_id"] == TRUST_ID;
+            let answer = stdout.lines().filter_map(|line| serde_json::from_str::<Value>(line).ok()).find(answered)?;
+            Some(json!(answer["response"]["response"]["workspace_trust_recorded"] == true))
+        }),
+    })
+}
+
+/// What Claude Code says on stderr when it leaves out part of a folder's
+/// setup for want of trust, as the folder it keeps the trust for (when the
+/// line names it) and what it left out. Two wordings, both from 2.1.332:
+///   `Ignoring 1 permissions.allow entry from .claude/settings.json: this
+///   workspace has not been trusted. Run … or set
+///   projects["/repo"].hasTrustDialogAccepted: true in /home/me/.claude.json.`
+///   `MCP server 'tracker': headersHelper not run — this workspace has no
+///   persisted trust; accept … or set projects["/repo"].hasTrustDialogAccepted in …`
+/// Started in a home directory, the second names no folder.
+fn untrusted(line: &str) -> Option<(Option<String>, String)> {
+    let at = ["this workspace has not been trusted", "this workspace has no persisted trust"].iter().find_map(|said| line.find(*said))?;
+    let held = line[..at].trim_end_matches(|c: char| c.is_whitespace() || matches!(c, ':' | ';' | ',' | '-' | '\u{2013}' | '\u{2014}'));
+    if held.is_empty() {
+        return None;
+    }
+    let directory = line.split_once("projects[\"").and_then(|(_, rest)| rest.split_once("\"].hasTrustDialogAccepted")).map(|(key, _)| key.to_string());
+    Some((directory.filter(|d| !d.is_empty()), held.to_string()))
+}
+
+/// One row of the answer to `mcp_status`.
+fn mcp_server(row: &Value) -> Option<McpServerState> {
+    let text = |value: &Value| value.as_str().filter(|t| !t.is_empty()).map(str::to_string);
+    Some(McpServerState {
+        name: text(&row["name"])?,
+        status: text(&row["status"]).unwrap_or_else(|| "pending".into()),
+        error: text(&row["error"]),
+        scope: text(&row["scope"]).or_else(|| text(&row["source"])),
+        transport: text(&row["transport"]).or_else(|| text(&row["config"]["type"])),
+        tools: row["tools"].as_array().into_iter().flatten().filter_map(|tool| text(&tool["name"])).collect(),
+    })
+}
+
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Claude {
@@ -113,6 +189,9 @@ pub struct Claude {
     no_usage: bool,
     /// Requests for what the session has cost that still wait for an answer.
     asked_cost: HashSet<String>,
+    /// Requests made for the interface that still wait for an answer, which
+    /// goes back to whoever asked (`Signal::Answer`) and is not shown.
+    asked: HashSet<String>,
     /// When the cost was last asked for, in ms.
     cost_asked_at: u64,
     /// The harness cannot say what the session has cost: stop asking.
@@ -560,6 +639,28 @@ impl Harness for Claude {
         (!self.no_usage).then(|| self.get_usage())
     }
 
+    fn heard(&mut self, line: &str) -> Vec<Signal> {
+        untrusted(line).map(|(directory, held)| Signal::Untrusted { directory, held }).into_iter().collect()
+    }
+
+    fn mcp(&mut self, action: &McpAction) -> Option<(String, Value)> {
+        let request = match action {
+            McpAction::List => json!({ "subtype": "mcp_status" }),
+            McpAction::Reconnect { server } => json!({ "subtype": "mcp_reconnect", "serverName": server }),
+            McpAction::Toggle { server, enabled } => json!({ "subtype": "mcp_toggle", "serverName": server, "enabled": enabled }),
+        };
+        let msg = self.control(request);
+        let id = format!("oak-{}", self.next_id);
+        self.asked.insert(id.clone());
+        Some((id, msg))
+    }
+
+    fn mcp_servers(&self, answer: &Value) -> Vec<McpServerState> {
+        // Oak's own server carries the brain; turning it off here would take the brain from the session.
+        let rows = answer["mcpServers"].as_array().into_iter().flatten();
+        rows.filter_map(mcp_server).filter(|server| server.name != mcp::SERVER).collect()
+    }
+
     fn save(&self) -> Value {
         serde_json::to_value(self).unwrap_or_default()
     }
@@ -710,6 +811,15 @@ impl Harness for Claude {
                             effort: Some(effort.to_string()),
                         });
                     }
+                } else if resp["request_id"].as_str().is_some_and(|id| self.asked.remove(id)) {
+                    // The answer is for whoever asked. One about the MCP servers
+                    // holds how each is configured, tokens included.
+                    forward = false;
+                    let answer = match resp["subtype"].as_str() {
+                        Some("success") => Ok(resp["response"].clone()),
+                        _ => Err(resp["error"].as_str().unwrap_or("the harness refused").to_string()),
+                    };
+                    signals.push(Signal::Answer { id: resp["request_id"].as_str().unwrap_or_default().to_string(), answer });
                 } else if resp["request_id"].as_str().is_some_and(|id| self.asked_cost.remove(id)) {
                     forward = false;
                     match resp["response"]["text"].as_str().and_then(cost_total) {
@@ -1123,6 +1233,127 @@ mod tests {
                 Some("t1".into())
             )]
         );
+    }
+
+    #[test]
+    fn what_is_held_back_for_want_of_trust_is_read_from_stderr() {
+        // As Claude Code 2.1.332 said them on 2026-12-16, started in a linked worktree of /srv/app.
+        let rules = "Ignoring 1 permissions.allow entry from .claude/settings.json: this workspace has not been trusted. Run Claude Code interactively here once and accept the trust dialog, or set projects[\"/srv/app\"].hasTrustDialogAccepted: true in /home/me/.claude.json.";
+        let helper = "MCP server 'tracker': headersHelper not run \u{2014} this workspace has no persisted trust; accept the trust dialog here once interactively, or set projects[\"/srv/app\"].hasTrustDialogAccepted in /home/me/.claude.json.";
+        let mut claude = Claude::default();
+        match &claude.heard(rules)[..] {
+            [Signal::Untrusted { directory, held }] => {
+                assert_eq!(directory.as_deref(), Some("/srv/app"));
+                assert_eq!(held, "Ignoring 1 permissions.allow entry from .claude/settings.json");
+            }
+            other => panic!("unexpected signals: {other:?}"),
+        }
+        match &claude.heard(helper)[..] {
+            [Signal::Untrusted { directory, held }] => {
+                assert_eq!(directory.as_deref(), Some("/srv/app"));
+                assert_eq!(held, "MCP server 'tracker': headersHelper not run");
+            }
+            other => panic!("unexpected signals: {other:?}"),
+        }
+        // Started in a home directory, it names no folder: its trust is never kept.
+        let home = "MCP server 'tracker': headersHelper not run \u{2014} this workspace has no persisted trust; not available to a session rooted at the home directory without a person present (home trust is session-only): run Claude Code interactively here and accept the trust dialog for that session, or work from a project directory you have trusted.";
+        assert!(matches!(&claude.heard(home)[..], [Signal::Untrusted { directory: None, held }] if held.starts_with("MCP server 'tracker'")));
+        // Anything else it says there is not about trust.
+        for line in ["", "Warning: no stdin data received in 3s", "this workspace has not been trusted", "certificate not trusted"] {
+            assert!(claude.heard(line).is_empty(), "{line}");
+        }
+    }
+
+    #[test]
+    fn a_yes_to_trust_is_told_to_a_process_started_for_it() {
+        let client = Client {
+            id: "claude".into(),
+            name: "Claude".into(),
+            kind: "claude".into(),
+            command: "claude".into(),
+            args: vec![],
+            env: Default::default(),
+            // On a host the program is found there, not looked up here.
+            host_id: Some("server".into()),
+        };
+        let Asking { command, stdin, answer } = trust(&client, "/srv/app").unwrap();
+        let args: Vec<String> = command.as_std().get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        // Nothing of the folder runs for it, and it leaves no conversation behind.
+        assert!(args.iter().any(|a| a == "--safe-mode") && args.iter().any(|a| a == "--no-session-persistence"));
+        let request: Value = serde_json::from_str(stdin.trim_end()).unwrap();
+        assert_eq!(request["request"], json!({ "subtype": "initialize", "workspaceTrust": { "accepted": true, "directory": "/srv/app" } }));
+        let said = |recorded: Value| {
+            let mut body = json!({ "commands": [], "pid": 7 });
+            if !recorded.is_null() {
+                body["workspace_trust_recorded"] = recorded;
+            }
+            let hook = json!({ "type": "system", "subtype": "hook_started" });
+            let answer = json!({ "type": "control_response", "response": { "subtype": "success", "request_id": TRUST_ID, "response": body } });
+            format!("{hook}\n{answer}\n")
+        };
+        assert_eq!(answer(&said(json!(true))), Some(json!(true)));
+        // The home directory's trust is never kept, and an older harness does not know the word.
+        let refused = trust(&client, "/home/me").unwrap().answer;
+        assert_eq!(refused(&said(json!(false))), Some(json!(false)));
+        let old = trust(&client, "/srv/app").unwrap().answer;
+        assert_eq!(old(&said(Value::Null)), Some(json!(false)));
+        let silent = trust(&client, "/srv/app").unwrap().answer;
+        assert_eq!(silent("not json\n"), None);
+    }
+
+    #[test]
+    fn the_mcp_servers_are_asked_for_and_changed_for_the_interface() {
+        let mut claude = Claude::default();
+        let (id, asked) = claude.mcp(&McpAction::List).unwrap();
+        assert_eq!((&asked["request_id"], &asked["request"]), (&json!(id), &json!({ "subtype": "mcp_status" })));
+        // As Claude Code 2.1.332 answered on 2026-12-16, with Oak's own server among them.
+        let body = json!({ "mcpServers": [
+            { "name": "oak", "status": "connected", "scope": "dynamic", "tools": [{ "name": "brain_search" }] },
+            { "name": "files", "status": "connected", "serverInfo": { "name": "files", "version": "0.1" },
+              "config": { "type": "stdio", "command": "python3", "args": ["serve.py"] }, "transport": "stdio", "scope": "project", "source": "project",
+              "tools": [{ "name": "hello", "annotations": {} }] },
+            { "name": "tracker", "status": "failed", "error": "Dynamic Client Registration rejected (HTTP 401): ",
+              "config": { "type": "http", "url": "https://tracker.example/mcp", "headers": { "Authorization": "Bearer secret" } },
+              "transport": "http", "urlHost": "tracker.example", "scope": "project", "source": "project" },
+        ] });
+        let parsed = claude.parse(&answer(&id, body.clone()));
+        // It holds how each server is configured: only whoever asked gets it.
+        assert!(!parsed.persist && !parsed.forward);
+        let [Signal::Answer { id: answered, answer: Ok(got) }] = &parsed.signals[..] else { panic!("{:?}", parsed.signals) };
+        assert_eq!((answered, got), (&id, &body));
+        let servers = claude.mcp_servers(got);
+        assert_eq!(
+            servers,
+            [
+                McpServerState {
+                    name: "files".into(),
+                    status: "connected".into(),
+                    error: None,
+                    scope: Some("project".into()),
+                    transport: Some("stdio".into()),
+                    tools: vec!["hello".into()],
+                },
+                McpServerState {
+                    name: "tracker".into(),
+                    status: "failed".into(),
+                    error: Some("Dynamic Client Registration rejected (HTTP 401): ".into()),
+                    scope: Some("project".into()),
+                    transport: Some("http".into()),
+                    tools: vec![],
+                },
+            ]
+        );
+        assert!(!serde_json::to_string(&servers).unwrap().contains("secret"));
+
+        // A server that cannot be reached again says why, and that is the answer.
+        let (id, asked) = claude.mcp(&McpAction::Reconnect { server: "tracker".into() }).unwrap();
+        assert_eq!(asked["request"], json!({ "subtype": "mcp_reconnect", "serverName": "tracker" }));
+        let refusal = json!({ "type": "control_response", "response": { "subtype": "error", "request_id": id, "error": "connection refused" } });
+        let parsed = claude.parse(&refusal);
+        assert!(!parsed.forward);
+        assert!(matches!(&parsed.signals[..], [Signal::Answer { answer: Err(why), .. }] if why == "connection refused"));
+        let (_, asked) = claude.mcp(&McpAction::Toggle { server: "files".into(), enabled: false }).unwrap();
+        assert_eq!(asked["request"], json!({ "subtype": "mcp_toggle", "serverName": "files", "enabled": false }));
     }
 
     #[test]

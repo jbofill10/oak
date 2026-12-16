@@ -2525,6 +2525,17 @@ body.sorting .queue-item {
   color: var(--text-3);
 }
 
+/* What the harness held back until the folder is trusted, as it worded each. */
+.trust-held {
+  margin: 6px 0 0;
+  padding-left: 18px;
+  color: var(--text);
+}
+
+.trust-held li + li {
+  margin-top: 2px;
+}
+
 .question {
   padding: 10px 13px 4px;
   display: flex;
@@ -3118,6 +3129,103 @@ body.sorting .queue-item {
   align-items: center;
   gap: 8px;
   margin-top: 16px;
+}
+
+/* ---- MCP servers --------------------------------------------------------- */
+
+.mcp-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg);
+}
+
+.mcp-row {
+  padding: 7px 8px 7px 11px;
+}
+
+.mcp-row + .mcp-row {
+  border-top: 1px solid var(--border);
+}
+
+.mcp-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.mcp-mark {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--text-3);
+}
+
+.mcp-mark.is-ok {
+  background: var(--green);
+}
+
+.mcp-mark.is-bad {
+  background: var(--red);
+}
+
+.mcp-mark.is-warn {
+  background: var(--attn);
+}
+
+.mcp-mark.is-wait {
+  background: var(--accent);
+}
+
+.mcp-name {
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mcp-where,
+.mcp-status {
+  flex: none;
+  font-size: 11.5px;
+  color: var(--text-3);
+}
+
+.mcp-status {
+  display: inline-flex;
+  align-items: center;
+  white-space: pre;
+}
+
+.mcp-error,
+.mcp-hint {
+  margin: 4px 0 1px 15px;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text-2);
+  user-select: text;
+  overflow-wrap: anywhere;
+}
+
+.mcp-error {
+  color: var(--red);
+}
+
+.mcp-reading {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.mcp-failed {
+  margin: 12px 0 0;
+  color: var(--red);
+  user-select: text;
+  overflow-wrap: anywhere;
 }
 
 .field {

@@ -10,6 +10,8 @@ import type {
   HarnessInfo,
   Host,
   Listing,
+  McpAction,
+  McpServers,
   Project,
   QueueAction,
   RepoInfo,
@@ -108,6 +110,10 @@ export const api = {
   queue: (id: string, action: QueueAction) => call<void>('queue', { id, action }),
   respondPermission: (id: string, requestId: string, decision: unknown) =>
     call<void>('respond_permission', { id, requestId, decision }),
+  /** Whether the user trusts the folder the conversation works in, which its harness held part of the setup back for. */
+  answerTrust: (id: string, trusted: boolean) => call<void>('answer_trust', { id, trusted }),
+  /** How the conversation's MCP servers stand, after doing `action` to one of them. Starts a harness that sleeps. */
+  mcp: (id: string, action: McpAction) => call<McpServers>('mcp', { id, action }),
   setModel: (id: string, model: string) => call<void>('set_model', { id, model }),
   setPermissionMode: (id: string, mode: string) => call<void>('set_permission_mode', { id, mode }),
   setEffort: (id: string, effort: string) => call<void>('set_effort', { id, effort }),

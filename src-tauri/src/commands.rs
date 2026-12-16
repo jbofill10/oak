@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use crate::forge::{Forge, PullRequest};
 use crate::git;
-use crate::harness::Usage;
+use crate::harness::{McpAction, Usage};
 use crate::hub::{Hub, NewSession, Status};
 use crate::remote::Machine;
 use crate::search;
@@ -203,6 +203,13 @@ pub async fn dispatch(core: &Core, cmd: &str, args: Value) -> Res<Reply> {
                 .map_err(err)?;
             done()
         }
+        // Whether the user trusts the folder a conversation works in, which its harness asked about.
+        "answer_trust" => {
+            hub.answer_trust(&arg::<String>(a, "id")?, arg(a, "trusted")?).await.map_err(err)?;
+            done()
+        }
+        // How a conversation's MCP servers stand, after connecting to one again or turning one on or off.
+        "mcp" => Ok(Reply::Json(hub.mcp(&arg::<String>(a, "id")?, arg::<McpAction>(a, "action")?).await.map_err(err)?)),
         "set_model" => {
             hub.set_model(&arg::<String>(a, "id")?, arg(a, "model")?).await.map_err(err)?;
             done()

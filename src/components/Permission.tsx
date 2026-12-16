@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { api } from '../api';
 import { useKind, useStore } from '../store';
-import type { PermissionReq, Session } from '../types';
+import type { PermissionReq, Session, TrustAsk } from '../types';
 import { EDIT_TOOLS } from '../lib/tools';
 import { relPath } from '../lib/format';
 import { AgentText, Markdown } from './Markdown';
@@ -176,6 +176,70 @@ function title(req: PermissionReq): string {
     default:
       return `Allow ${req.toolName.replace(/^mcp__/, '').replace(/__/g, ' · ')}?`;
   }
+}
+
+/**
+ * The question a harness would ask in its terminal the first time it is
+ * started in a folder: whether the user trusts it. Under Oak the harness
+ * starts anyway and holds back what the folder's files would run or allow,
+ * so the question is put here, with what was held back. Nothing waits on the
+ * answer: the agent works on without those parts meanwhile.
+ */
+export function TrustDock({ session, trust }: { session: Session; trust: TrustAsk }) {
+  const home = useStore((s) => s.app?.home);
+  const fail = useStore((s) => s.fail);
+  const client = useStore((s) => s.app?.clients.find((c) => c.id === session.client_id));
+  const [busy, setBusy] = useState(false);
+  const [armed, setArmed] = useState(false);
+  useEffect(() => {
+    // As with a permission: a key already on its way down cannot answer it.
+    const timer = setTimeout(() => setArmed(true), 600);
+    return () => clearTimeout(timer);
+  }, []);
+  const answer = (trusted: boolean) => {
+    setBusy(true);
+    api
+      .answerTrust(session.id, trusted)
+      .catch(fail)
+      .finally(() => setBusy(false));
+  };
+  const folder = trust.directory ?? session.cwd;
+  const who = client?.name ?? 'The harness';
+  // The harness keeps trust for a repository as a whole, so a session in one of its worktrees is asked about the repository.
+  const wider = folder !== session.cwd;
+  return (
+    <div className="perm" role="alertdialog" aria-label="Trust this folder?">
+      <div className="perm-head">
+        <span className="perm-title">Trust this folder?</span>
+      </div>
+      <div className="perm-body">
+        <div className="perm-desc mono">{relPath(folder, undefined, home)}</div>
+        <div className="perm-desc">
+          {who} has not been told that you trust this folder, so it left out part of the folder's setup:
+          <ul className="trust-held">
+            {trust.held.map((held) => (
+              <li key={held}>{held}</li>
+            ))}
+          </ul>
+        </div>
+        <div className="perm-reason">
+          Trusting it lets what the folder's own files set up run with your account: MCP servers and their helper scripts, hooks,
+          permission rules. {wider ? 'It covers the whole repository, its worktrees included, ' : 'It covers the folder and everything in it, '}
+          for every session of {who}, in Oak and in a terminal. The agent then starts again, once it is idle.
+        </div>
+      </div>
+      <div className="perm-actions">
+        <button type="button" className="btn" disabled={busy} onClick={() => answer(false)} data-hotkey={armed ? 'n' : undefined} title="Press n">
+          Don't trust
+          <Cap k="n" />
+        </button>
+        <button type="button" className="btn primary" disabled={busy} onClick={() => answer(true)} data-hotkey={armed ? 'y' : undefined} title="Press y">
+          {busy ? 'Trusting…' : 'Trust this folder'}
+          <Cap k="y" />
+        </button>
+      </div>
+    </div>
+  );
 }
 
 /** The pending permission prompt, docked above the composer. */

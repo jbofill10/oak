@@ -32,6 +32,7 @@ export function emptyView(): View {
     items: [],
     turns: [],
     permissions: {},
+    trust: null,
     artifacts: [],
     agents: [],
     scratch: {},
@@ -266,6 +267,12 @@ function input(v: View, e: Envelope) {
   } else if (d.type === 'interrupt') {
     v._.interrupted = true;
     notice(v, e.ts, 'info', 'Interrupted');
+  } else if (d.type === 'trust_answer') {
+    // A yes waits for the harness to record it; a no stands for the conversation.
+    if (d.trusted === false) {
+      v.trust = { state: 'declined', directory: d.directory ?? v.trust?.directory ?? null, held: v.trust?.held ?? [] };
+      notice(v, e.ts, 'info', `Left ${d.directory ?? 'the folder'} untrusted. The agent goes on without what was held back, and this conversation does not ask again.`);
+    }
   } else if (d.type === 'permission') {
     const req = v.permissions[d.request_id];
     if (!req) return;
@@ -368,11 +375,37 @@ function oak(v: View, e: Envelope) {
       v.meta = { ...v.meta, runningCostUsd: Math.max(0, total - v._.costBase) };
       break;
     }
+    // The same events, read the same way, as the backend's trust.rs.
+    case 'trust_ask':
+      v.trust = {
+        state: v.trust?.state === 'declined' ? 'declined' : 'asked',
+        directory: typeof d.directory === 'string' ? d.directory : null,
+        held: Array.isArray(d.held) ? d.held.filter((h: unknown) => typeof h === 'string') : [],
+      };
+      break;
+    case 'trust_recorded': {
+      const where = d.directory ?? 'the folder';
+      if (d.recorded !== true) {
+        notice(v, e.ts, 'warn', `Trust for ${where} was not recorded.`, d.error || undefined);
+        break;
+      }
+      v.trust = { state: 'trusted', directory: d.directory ?? null, held: [] };
+      const when =
+        d.restart === 'now'
+          ? "The agent starts again now, with the folder's whole setup."
+          : d.restart === 'later'
+            ? "The agent starts again with the folder's whole setup once it is idle."
+            : "The agent starts with the folder's whole setup from now on.";
+      notice(v, e.ts, 'info', `You trusted ${where}. ${when}`);
+      break;
+    }
     case 'process':
       // A new process says what it starts from before its first turn.
       if (d.state === 'started') {
         v._.costBase = undefined;
         v.meta = { ...v.meta, runningCostUsd: 0, activity: 'starting', activitySince: e.ts };
+        // It says again what it holds back, if it still does.
+        if (v.trust?.state === 'asked') v.trust = null;
       }
       // Oak came back to a harness that kept working while no Oak was attached.
       if (d.state === 'attached') {

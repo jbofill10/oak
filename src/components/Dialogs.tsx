@@ -9,6 +9,7 @@ import { freeWorktrees } from '../lib/tabs';
 import { modelLabel } from '../lib/modes';
 import { modelsFor, oneShotClients } from '../lib/oneshot';
 import { KeysDialog } from './KeyBar';
+import { McpDialog } from './Mcp';
 import { AddProject } from './AddProject';
 import { SearchBox } from './Search';
 import { SettingsDialog } from './Settings';
@@ -301,6 +302,7 @@ export function Dialogs() {
   if (dialog.type === 'add-project') return <AddProject hostId={dialog.hostId} />;
   if (dialog.type === 'search') return <SearchBox commands={dialog.commands} />;
   if (dialog.type === 'keys') return <KeysDialog />;
+  if (dialog.type === 'mcp') return <McpDialog sessionId={dialog.sessionId} />;
   return (
     <Modal title={dialog.title} onClose={() => setDialog(null)} width={400}>
       <p className="modal-text">{dialog.body}</p>

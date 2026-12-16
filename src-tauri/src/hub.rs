@@ -29,13 +29,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{oneshot, Mutex as AsyncMutex};
 
 use crate::artifacts::{self, Made, Rules, ScratchFile, Shelf};
 use crate::brain::{self, Brain, Checked, Draft, Outcome, Proof, Provenance, Query};
 use crate::git;
 use crate::handover;
-use crate::harness::{self, Ask, Harness, McpServer, Moment, Signal, SpawnSpec, Usage};
+use crate::harness::{self, Ask, Harness, McpAction, McpServer, Moment, Signal, SpawnSpec, Usage};
 use crate::joining;
 use crate::keeper::{self, Said};
 use crate::mcp;
@@ -45,6 +45,7 @@ use crate::remote::{self, Lease, Machine, Remote};
 use crate::store::{clients_from, Client, Data, FirstPrompt, Host, Project, Session, Settings, Store, Worktree};
 use crate::summary;
 use crate::touched::Touched;
+use crate::trust::{Standing, Trust};
 use crate::util::{new_id, now_ms, prompt_subject, slugify, title_from};
 
 /// Where the last reported plan usage of every client is kept, in the data directory.
@@ -64,6 +65,11 @@ const RUNS: &str = "runs";
 
 /// How long a keeper has to say whether it runs once Oak attaches to it.
 const ATTACH_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// How long a harness has to say how its MCP servers stand, and how long to
+/// change one: a server that is connected to again may take its time to answer.
+const MCP_LIST_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
+const MCP_CHANGE_WAIT: std::time::Duration = std::time::Duration::from_secs(90);
 
 /// What was last seen of a project on a host.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -166,6 +172,13 @@ struct Inner {
     shelf: Option<Shelf>,
     /// What counts as an artifact where the session works. Worked out when first needed.
     rules: Option<Rules>,
+    /// Where the question of trusting the folder stands, as the log has it.
+    trust: Trust,
+    /// The running process started before the folder was trusted, and does
+    /// not see that it is now: it is started again once it is idle.
+    restart: bool,
+    /// Who waits for the harness to answer a request, by the request's id.
+    answers: HashMap<String, oneshot::Sender<Result<Value, String>>>,
 }
 
 /// Something the brain told a session without being asked.
@@ -220,6 +233,8 @@ struct Checkpoint {
     brain_seen: u64,
     brain_shown: Vec<String>,
     brain_cite: String,
+    /// The process is to start again once idle (`Inner::restart`).
+    restart: bool,
 }
 
 /// Why Oak could not attach to a keeper: how the attach command ended, and what it said.
@@ -649,6 +664,7 @@ impl Hub {
                         shelf.note(&v["data"]);
                     }
                     inner.queue.note(v["kind"].as_str().unwrap_or_default(), &v["data"]);
+                    inner.trust.note(v["kind"].as_str().unwrap_or_default(), &v["data"]);
                     if let Some(recovery) = recovery.as_mut() {
                         recovery.read(&v, &mut shelf);
                     }
@@ -789,6 +805,7 @@ impl Hub {
         let seq = if persist {
             // The queue is what the log says it is, read back the same way at load.
             inner.queue.note(kind, &data);
+            inner.trust.note(kind, &data);
             inner.seq += 1;
             inner.seq
         } else {
@@ -923,6 +940,7 @@ impl Hub {
         inner.generation += 1;
         inner.answering = 0;
         inner.stopping = false;
+        inner.restart = false;
         inner.proc = Some(Proc { stdin, harness });
         inner.run = Some(Kept { run, kind: client.kind.clone(), offset: 0, note: self.checkpoint_path(id) });
         self.pids.lock().unwrap().insert(id.to_string(), pid);
@@ -961,9 +979,11 @@ impl Hub {
         let tail: Arc<Mutex<VecDeque<String>>> = Arc::new(Mutex::new(VecDeque::new()));
         if let Some(stderr) = stderr {
             let tail = tail.clone();
+            let (hub, live) = (self.clone(), live.clone());
             crate::util::spawn(async move {
                 let mut lines = BufReader::new(stderr).lines();
                 while let Ok(Some(line)) = lines.next_line().await {
+                    hub.on_said(&live, generation, &line).await;
                     let mut t = tail.lock().unwrap();
                     if t.len() >= 40 {
                         t.pop_front();
@@ -1011,6 +1031,36 @@ impl Hub {
             if let Some(proc) = inner.proc.as_mut() {
                 proc.stdin = None;
             }
+        }
+    }
+
+    /// Take in a line the harness wrote beside its protocol. Most say
+    /// nothing Oak acts on; they are kept for when the harness ends badly.
+    async fn on_said(&self, live: &Arc<Live>, generation: u64, line: &str) {
+        let mut guard = live.inner.lock().await;
+        let inner = &mut *guard;
+        if inner.generation != generation {
+            return;
+        }
+        let Some(proc) = inner.proc.as_mut() else { return };
+        for signal in proc.harness.heard(line) {
+            if let Signal::Untrusted { directory, held } = signal {
+                self.untrusted(&live.id, inner, directory, held).await;
+            }
+        }
+    }
+
+    /// The harness held `held` back for want of trust in the folder: ask the
+    /// user about it in the conversation, once for all it holds back.
+    async fn untrusted(&self, id: &str, inner: &mut Inner, directory: Option<String>, held: String) {
+        // A process started before the folder was trusted says what held then.
+        if inner.restart {
+            return;
+        }
+        let directory = directory.or_else(|| inner.trust.directory.clone()).or_else(|| self.session(id).ok().map(|s| s.cwd));
+        if let Some(asked) = inner.trust.report(directory.as_deref(), &held) {
+            self.record(id, inner, "oak", asked, true).await;
+            self.checkpoint(inner);
         }
     }
 
@@ -1078,6 +1128,10 @@ impl Hub {
                     // The turn moved the limits.
                     self.ask_usage(id, inner).await;
                     self.after_turn(id, inner, failed).await;
+                    // What it was waiting to start again for can be done now, unless the queue went on.
+                    if inner.restart {
+                        self.restart_later(id);
+                    }
                 }
                 Signal::PermissionCancelled { id: request_id } => {
                     inner.pending.remove(&request_id);
@@ -1154,6 +1208,13 @@ impl Hub {
                     }
                 }
                 Signal::Made { made, tool_use } => self.keep_artifact(id, inner, made, tool_use).await,
+                Signal::Untrusted { directory, held } => self.untrusted(id, inner, directory, held).await,
+                // Whoever asked may have given up waiting.
+                Signal::Answer { id: request_id, answer } => {
+                    if let Some(waiting) = inner.answers.remove(&request_id) {
+                        let _ = waiting.send(answer);
+                    }
+                }
                 // Shown while the turn runs and not logged: its result says what it cost.
                 Signal::Cost(total) => {
                     self.record(id, inner, "oak", json!({ "type": "cost", "total_usd": total }), false).await;
@@ -1242,6 +1303,7 @@ impl Hub {
         self.checkpoint(inner);
         inner.proc = None;
         inner.pending.clear();
+        inner.answers.clear();
         inner.background = 0;
         inner.turn = None;
         self.pids.lock().unwrap().remove(id);
@@ -1254,6 +1316,9 @@ impl Hub {
     async fn finish(&self, id: &str, inner: &mut Inner, code: Option<i32>, stderr: String) {
         inner.proc = None;
         inner.pending.clear();
+        // Nobody answers them now, and the next process starts with what holds then.
+        inner.answers.clear();
+        inner.restart = false;
         inner.background = 0;
         self.pids.lock().unwrap().remove(id);
         let mid_turn = inner.turn.is_some();
@@ -1320,6 +1385,7 @@ impl Hub {
             brain_seen: inner.brain_seen,
             brain_shown: inner.brain_shown.iter().cloned().collect(),
             brain_cite: inner.brain_cite.to_string(),
+            restart: inner.restart,
         };
         let Ok(bytes) = serde_json::to_vec(&checkpoint) else { return };
         let tmp = kept.note.with_extension("json.tmp");
@@ -1376,6 +1442,7 @@ impl Hub {
         inner.brain_seen = checkpoint.brain_seen;
         inner.brain_shown = checkpoint.brain_shown.into_iter().collect();
         inner.brain_cite = brain::cite_rule(&checkpoint.brain_cite);
+        inner.restart = checkpoint.restart;
         inner.rules = None;
         let generation = inner.generation;
         let (mut child, mut reader) = match (running, child, stdout) {
@@ -1648,7 +1715,7 @@ impl Hub {
     async fn send_as(self: &Arc<Self>, id: &str, text: String, said: Option<String>) -> Result<()> {
         self.check_held(id)?;
         self.reach(id).await?;
-        self.match_brain(id).await;
+        self.retire_stale(id).await;
         let live = self.live(id);
         let mut guard = live.inner.lock().await;
         let inner = &mut *guard;
@@ -1979,8 +2046,8 @@ impl Hub {
             self.check_held(id)?;
             self.reach(id).await?;
             // As for any prompt: a harness that outlived the last Oak is attached
-            // to first, and an idle one started with the wrong brain is replaced.
-            self.match_brain(id).await;
+            // to first, and an idle one that should not go on as it was started is replaced.
+            self.retire_stale(id).await;
         }
         let live = self.live(id);
         let mut guard = live.inner.lock().await;
@@ -3479,26 +3546,30 @@ impl Hub {
         }
     }
 
-    /// Before a prompt, put a harness to sleep whose brain no longer matches
-    /// the setting: one started with the brain after it was turned off, or
-    /// without it after it was turned on. The prompt then starts a harness
-    /// that resumes the conversation as it should run now. Only between
-    /// turns: one at work keeps what it started with until it is done.
-    async fn match_brain(self: &Arc<Self>, id: &str) {
+    /// Before a prompt, put a harness to sleep that should not go on as it
+    /// was started: one whose brain no longer matches the setting (started
+    /// with the brain after it was turned off, or without it after it was
+    /// turned on), or one started before its folder was trusted, which does
+    /// not see that it is now. The prompt then starts a harness that resumes
+    /// the conversation as it should run now. Only between turns: one at
+    /// work keeps what it started with until it is done. True when one was
+    /// put to sleep.
+    async fn retire_stale(self: &Arc<Self>, id: &str) -> bool {
         // One that outlived the last Oak is attached to first, to learn how it was started.
         if self.reattach_now(id).await.is_err() {
-            return;
+            return false;
         }
         let live = self.live(id);
         let run = {
             let inner = live.inner.lock().await;
-            let Some(proc) = inner.proc.as_ref() else { return };
+            let Some(proc) = inner.proc.as_ref() else { return false };
             if inner.stopping || inner.turn.is_some() || !inner.pending.is_empty() || inner.background > 0 {
-                return;
+                return false;
             }
-            let Ok(machine) = self.session_machine(id) else { return };
-            if inner.brain_on == self.brain_server(id, &machine, proc.harness.tools_in_band()).is_some() {
-                return;
+            let Ok(machine) = self.session_machine(id) else { return false };
+            let brain_as_set = inner.brain_on == self.brain_server(id, &machine, proc.harness.tools_in_band()).is_some();
+            if brain_as_set && !inner.restart {
+                return false;
             }
             inner.run.as_ref().map(|kept| kept.run.clone())
         };
@@ -3514,6 +3585,173 @@ impl Hub {
         // rather than leave it to the removal that ending started.
         if let Some(run) = run {
             run.remove().await;
+        }
+        true
+    }
+
+    /// Start a conversation's harness again if it is idle and should not go
+    /// on as it was started, so that it is ready as it should run now. One at
+    /// work is left alone: `retire_stale` takes it before its next prompt.
+    async fn restart_idle(self: &Arc<Self>, id: &str) {
+        if !self.retire_stale(id).await {
+            return;
+        }
+        let Err(e) = self.start(id).await else { return };
+        let live = self.live(id);
+        let mut guard = live.inner.lock().await;
+        let message = format!("The agent could not be started again: {e}");
+        self.record(id, &mut guard, "oak", json!({ "type": "error", "message": message }), true).await;
+    }
+
+    /// `restart_idle`, off the loop that reads the harness.
+    fn restart_later(self: &Arc<Self>, id: &str) {
+        let (hub, id) = (self.clone(), id.to_string());
+        crate::util::spawn(async move { hub.restart_idle(&id).await });
+    }
+
+    // ------------------------------------------------------------------ trust
+
+    /// Take the user's answer to whether they trust the folder a conversation
+    /// works in, which its harness held part of the setup back for. A yes is
+    /// handed to the harness to record (`harness::trust`), which makes it
+    /// hold for every session of that client there; the harnesses that
+    /// started without it start again once idle.
+    pub async fn answer_trust(self: &Arc<Self>, id: &str, trusted: bool) -> Result<()> {
+        self.check_held(id)?;
+        let live = self.live(id);
+        let (client, cwd, directory) = {
+            let mut guard = live.inner.lock().await;
+            let inner = &mut *guard;
+            self.ensure_loaded(id, inner).await?;
+            if inner.trust.standing != Standing::Asked {
+                bail!("nothing asks about trusting this folder any more");
+            }
+            let session = self.session(id)?;
+            let client = self.store.lock().unwrap().client(&session.client_id).cloned();
+            let client = client.ok_or_else(|| anyhow!("client \"{}\" no longer exists", session.client_id))?;
+            let directory = inner.trust.directory.clone().unwrap_or_else(|| session.cwd.clone());
+            let answer = json!({ "type": "trust_answer", "trusted": trusted, "directory": directory });
+            self.record(id, inner, "in", answer, true).await;
+            if !trusted {
+                return Ok(());
+            }
+            (client, PathBuf::from(&session.cwd), directory)
+        };
+        // Not under the conversation's lock: the harness takes a moment to start.
+        let refused = match self.have_trusted(id, &client, &cwd, &directory).await {
+            Ok(true) => None,
+            Ok(false) => Some(format!("{} keeps no record of trust for this folder.", client.name)),
+            Err(e) => Some(format!("{e:#}")),
+        };
+        let Some(refused) = refused else {
+            // It holds for every conversation of the client that was told the same.
+            for other in self.loaded_of(&client.id) {
+                self.trust_recorded(&other, &directory).await;
+            }
+            return Ok(());
+        };
+        let mut guard = live.inner.lock().await;
+        let failed = json!({ "type": "trust_recorded", "directory": directory, "recorded": false, "error": refused });
+        self.record(id, &mut guard, "oak", failed, true).await;
+        Ok(())
+    }
+
+    /// Have a conversation's client record `directory` as trusted, on the
+    /// machine the conversation works on.
+    async fn have_trusted(&self, id: &str, client: &Client, cwd: &Path, directory: &str) -> Result<bool> {
+        self.reach(id).await?;
+        let machine = self.session_machine(id)?;
+        harness::trust(client, &machine, cwd, directory).await
+    }
+
+    /// The loaded conversations that run on a client.
+    fn loaded_of(&self, client_id: &str) -> Vec<String> {
+        let ids: Vec<String> = self.lives.lock().unwrap().keys().cloned().collect();
+        let store = self.store.lock().unwrap();
+        ids.into_iter().filter(|id| store.session(id).is_some_and(|s| s.client_id == client_id)).collect()
+    }
+
+    /// The harness has `directory` on record as trusted: settle the question
+    /// in a conversation that asks about it, and start its harness again,
+    /// now if it is idle, else when its turn ends.
+    async fn trust_recorded(self: &Arc<Self>, id: &str, directory: &str) {
+        let live = self.live(id);
+        let idle = {
+            let mut guard = live.inner.lock().await;
+            let inner = &mut *guard;
+            if inner.trust.standing != Standing::Asked || inner.trust.directory.as_deref() != Some(directory) {
+                return;
+            }
+            let running = inner.proc.is_some();
+            let idle = running && !inner.stopping && inner.turn.is_none() && inner.pending.is_empty() && inner.background == 0;
+            // Said with it, so the conversation reads when it takes effect.
+            let restart = match (running, idle) {
+                (false, _) => Value::Null,
+                (true, true) => json!("now"),
+                (true, false) => json!("later"),
+            };
+            let recorded = json!({ "type": "trust_recorded", "directory": directory, "recorded": true, "restart": restart });
+            self.record(id, inner, "oak", recorded, true).await;
+            inner.restart = running;
+            self.checkpoint(inner);
+            idle
+        };
+        if idle {
+            self.restart_idle(id).await;
+        }
+    }
+
+    // ------------------------------------------------------------ MCP servers
+
+    /// How a conversation's MCP servers stand, after doing `action` to one of
+    /// them. A harness that sleeps is started for it. What `action` came to,
+    /// when it failed, is in `error`: the servers are worth showing either way.
+    pub async fn mcp(self: &Arc<Self>, id: &str, action: McpAction) -> Result<Value> {
+        self.check_held(id)?;
+        self.reach(id).await?;
+        let error = match action {
+            McpAction::List => None,
+            _ => self.ask_harness(id, &action, MCP_CHANGE_WAIT).await.err().map(|e| e.to_string()),
+        };
+        let answer = self.ask_harness(id, &McpAction::List, MCP_LIST_WAIT).await?;
+        let live = self.live(id);
+        let inner = live.inner.lock().await;
+        let servers = inner.proc.as_ref().map(|p| p.harness.mcp_servers(&answer)).unwrap_or_default();
+        Ok(json!({ "servers": servers, "error": error }))
+    }
+
+    /// Put a request about its MCP servers to a conversation's harness and
+    /// wait for the answer.
+    async fn ask_harness(self: &Arc<Self>, id: &str, action: &McpAction, wait: std::time::Duration) -> Result<Value> {
+        let live = self.live(id);
+        let (request, answer) = {
+            let mut guard = live.inner.lock().await;
+            let inner = &mut *guard;
+            self.ensure_loaded(id, inner).await?;
+            if inner.proc.is_none() {
+                if self.session(id)?.worktree_pending {
+                    bail!("this session starts with its first message");
+                }
+                self.spawn(&live, inner).await?;
+            }
+            let asked = inner.proc.as_mut().and_then(|p| p.harness.mcp(action));
+            let Some((request, msg)) = asked else { bail!("this harness does not say how its MCP servers stand") };
+            let (tell, answer) = oneshot::channel();
+            inner.answers.insert(request.clone(), tell);
+            if let Err(e) = self.write(inner, &msg).await {
+                inner.answers.remove(&request);
+                return Err(e);
+            }
+            (request, answer)
+        };
+        match tokio::time::timeout(wait, answer).await {
+            Ok(Ok(Ok(body))) => Ok(body),
+            Ok(Ok(Err(said))) => bail!("{said}"),
+            Ok(Err(_)) => bail!("the harness stopped before it answered"),
+            Err(_) => {
+                live.inner.lock().await.answers.remove(&request);
+                bail!("the harness took too long to answer")
+            }
         }
     }
 
@@ -4357,6 +4595,100 @@ done
         assert_eq!(lines.len(), 3, "{lines:?}");
         assert!(lines[2].contains("--mcp-config="), "{}", lines[2]);
         assert_eq!(log().matches("\"moment\":\"start\"").count(), 2);
+
+        hub.stop(&id).await;
+        until("its run is cleared away", || !data.join(RUNS).join(&id).exists()).await;
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// As `FAKE_CLAUDE`, in a folder it keeps a record of trust for, in a
+    /// file beside it. Started before the folder is trusted it says on stderr
+    /// what it leaves out, as Claude Code words it, and its one MCP server
+    /// fails. Started in safe mode it is the process that records the trust.
+    const FAKE_WARY: &str = r#"#!/bin/sh
+case " $* " in
+  *' --safe-mode '*)
+    IFS= read -r line
+    : >"$0.trusted"
+    echo '{"type":"control_response","response":{"subtype":"success","request_id":"oak-trust","response":{"workspace_trust_recorded":true}}}'
+    exit 0
+    ;;
+esac
+{ printf '%s' "$*" | tr '\n' ' '; echo; } >>"$0.args"
+tracker=connected
+if [ ! -e "$0.trusted" ]; then
+  tracker=failed
+  echo "Ignoring 1 permissions.allow entry from .claude/settings.json: this workspace has not been trusted. Run Claude Code interactively here once and accept the trust dialog, or set projects[\"$PWD\"].hasTrustDialogAccepted: true in /cfg/.claude.json." >&2
+  echo "MCP server 'tracker': headersHelper not run — this workspace has no persisted trust; accept the trust dialog here once interactively, or set projects[\"$PWD\"].hasTrustDialogAccepted in /cfg/.claude.json." >&2
+fi
+while IFS= read -r line; do
+  case $line in
+    *'"subtype":"mcp_status"'*)
+      id=$(printf '%s' "$line" | sed 's/.*"request_id":"\([^"]*\)".*/\1/')
+      printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{"mcpServers":[{"name":"tracker","status":"%s","scope":"project","transport":"http"}]}}}\n' "$id" "$tracker"
+      ;;
+    *'"subtype":"mcp_reconnect"'*)
+      id=$(printf '%s' "$line" | sed 's/.*"request_id":"\([^"]*\)".*/\1/')
+      printf '{"type":"control_response","response":{"subtype":"error","request_id":"%s","error":"no token"}}\n' "$id"
+      ;;
+    *'"type":"user"'*)
+      echo '{"type":"system","subtype":"init","session_id":"fake-conversation","model":"fake"}'
+      echo '{"type":"assistant","message":{"content":[{"type":"text","text":"answer"}]}}'
+      echo '{"type":"result","subtype":"success","result":"answer"}'
+      ;;
+  esac
+done
+"#;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_folder_the_harness_holds_back_for_is_asked_about_and_trusted_through_it() {
+        let tmp = std::env::temp_dir().join(format!("oak-trust-{}", new_id()));
+        let data = fake_store(&tmp);
+        std::fs::write(tmp.join("fake-claude"), FAKE_WARY).unwrap();
+        let quiet: Emit = Arc::new(|_: &str, _: Value| {});
+        let hub = Hub::new(quiet, Store::load(data.clone()));
+        let request = serde_json::from_value(json!({ "project_id": "p", "client_id": "fake" })).unwrap();
+        let id = hub.create_session(request).await.unwrap().id;
+        let log_path = data.join("sessions").join(format!("{id}.jsonl"));
+        let log = || std::fs::read_to_string(&log_path).unwrap_or_default();
+        let events = |of: &str| -> Vec<Value> {
+            let lines = log();
+            let all = lines.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok());
+            all.filter(|e| e["data"]["type"] == of).map(|e| e["data"].clone()).collect()
+        };
+        let starts = || std::fs::read_to_string(tmp.join("fake-claude.args")).unwrap_or_default().lines().count();
+        let tracker = |servers: Value| servers["servers"][0]["status"].as_str().unwrap_or_default().to_string();
+
+        // Started where it has no word of trust, it says what it leaves out: one question for all of it.
+        hub.start(&id).await.unwrap();
+        until("the question", || events("trust_ask").len() == 2).await;
+        let asked = events("trust_ask").pop().unwrap();
+        let folder = asked["directory"].as_str().unwrap().to_string();
+        assert!(folder.ends_with("/work"), "{asked}");
+        assert_eq!(
+            asked["held"],
+            json!(["Ignoring 1 permissions.allow entry from .claude/settings.json", "MCP server 'tracker': headersHelper not run"])
+        );
+        // Its servers can be asked for, and the one that needed the folder's script is down.
+        let before = hub.mcp(&id, McpAction::List).await.unwrap();
+        assert_eq!((tracker(before.clone()), &before["error"]), ("failed".to_string(), &Value::Null));
+        // Connecting to it again fails for the same want: that is said, beside the servers as they stand.
+        let again = hub.mcp(&id, McpAction::Reconnect { server: "tracker".into() }).await.unwrap();
+        assert_eq!((tracker(again.clone()), &again["error"]), ("failed".to_string(), &json!("no token")));
+
+        // A yes is recorded by a process of the harness started for it, and the idle harness starts again.
+        hub.answer_trust(&id, true).await.unwrap();
+        assert!(tmp.join("fake-claude.trusted").is_file());
+        until("it starts again", || starts() == 2 && log().matches("\"state\":\"started\"").count() == 2).await;
+        assert_eq!(events("trust_answer"), [json!({ "type": "trust_answer", "trusted": true, "directory": folder })]);
+        assert_eq!(events("trust_recorded"), [json!({ "type": "trust_recorded", "directory": folder, "recorded": true, "restart": "now" })]);
+        assert!(log().contains("\"expected\":true"), "{}", log());
+        // The one that started with the trust holds nothing back, so nothing is asked again.
+        let after = hub.mcp(&id, McpAction::List).await.unwrap();
+        assert_eq!(tracker(after), "connected");
+        assert_eq!(events("trust_ask").len(), 2);
+        // The question is settled: there is nothing left to answer.
+        assert!(hub.answer_trust(&id, true).await.is_err());
 
         hub.stop(&id).await;
         until("its run is cleared away", || !data.join(RUNS).join(&id).exists()).await;

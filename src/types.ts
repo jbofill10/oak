@@ -791,6 +791,43 @@ export interface PermissionReq {
   ts: number;
 }
 
+/**
+ * Where a conversation stands on trusting the folder it works in. A harness
+ * that keeps such a record leaves out part of the folder's setup until the
+ * user has said yes, and Oak asks in its place.
+ */
+export interface TrustAsk {
+  /** `asked` waits for the user; `declined` and `trusted` are how they answered. */
+  state: 'asked' | 'declined' | 'trusted';
+  /** The folder the harness keeps the trust for: a repository's root for all of it. */
+  directory: string | null;
+  /** What the harness said it held back, one line each. */
+  held: string[];
+}
+
+/** One MCP server of a conversation, as its harness reports it. */
+export interface McpServerState {
+  name: string;
+  status: 'connected' | 'failed' | 'needs-auth' | 'pending' | 'disabled' | (string & {});
+  /** Why it is not connected, when the harness says. */
+  error: string | null;
+  /** Where it is configured: project, user, local and so on. */
+  scope: string | null;
+  /** How it is reached: stdio, http, sse. */
+  transport: string | null;
+  /** Its tools by name, while it is connected. */
+  tools: string[];
+}
+
+/** What can be asked about a conversation's MCP servers. */
+export type McpAction = { op: 'list' } | { op: 'reconnect'; server: string } | { op: 'toggle'; server: string; enabled: boolean };
+
+/** The servers after an action, and why the action failed when it did. */
+export interface McpServers {
+  servers: McpServerState[];
+  error: string | null;
+}
+
 /** A request to the model that failed and that the harness sends again by itself. */
 export interface Retry {
   attempt: number;
@@ -858,6 +895,8 @@ export interface View {
   items: Item[];
   turns: Turn[];
   permissions: Record<string, PermissionReq>;
+  /** The question of trusting the folder, once the harness has held something back for it. */
+  trust: TrustAsk | null;
   artifacts: Artifact[];
   /**
    * The tool calls that started a subagent, in the order they were made, those of

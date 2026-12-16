@@ -24,7 +24,7 @@ import { startedFrom, tabLabel } from '../lib/tabs';
 import { changedCount } from '../lib/turns';
 import { Agents } from './Agents';
 import { Composer } from './Composer';
-import { PermissionDock } from './Permission';
+import { PermissionDock, TrustDock } from './Permission';
 import { StatusLine } from './StatusLine';
 import { TabStrip } from './Tabs';
 import { PromptText, Timeline } from './Timeline';
@@ -367,10 +367,17 @@ function ChatBody(props: { session: Session; view: View; status: Status | undefi
         <Timeline session={session} view={view} status={status} summed={lens === 'summary'} />
       )}
       {/* A prompt has a slot of its own, which gives up height where the composer's cannot. */}
-      {pending.length > 0 && (
+      {pending.length > 0 ? (
         <div className="dock dock-prompt">
           <PermissionDock session={session} requests={pending} />
         </div>
+      ) : (
+        // The agent waits on a request and not on this, so a request comes first.
+        view.trust?.state === 'asked' && (
+          <div className="dock dock-prompt">
+            <TrustDock session={session} trust={view.trust} />
+          </div>
+        )
       )}
       <div className="dock">
         {session.archived_at && (
