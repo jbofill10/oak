@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
+  <!-- Oak's icon: an oak whose limbs are a branch graph. scripts/icons.sh draws
+       src-tauri/icons from this file, and on Linux it is installed as it is. -->
+  <defs>
+    <linearGradient id="tile" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="0" y2="512">
+      <stop offset="0" stop-color="#2c2924"/>
+      <stop offset="1" stop-color="#141311"/>
+    </linearGradient>
+    <linearGradient id="amber" gradientUnits="userSpaceOnUse" x1="0" y1="70" x2="0" y2="450">
+      <stop offset="0" stop-color="#efc583"/>
+      <stop offset="1" stop-color="#c58d45"/>
+    </linearGradient>
+  </defs>
+  <!-- The tile, with a faint rim that keeps its edge on a dark background. -->
+  <rect width="512" height="512" rx="116" fill="url(#tile)"/>
+  <rect x="3" y="3" width="506" height="506" rx="113" fill="none" stroke="#fff" stroke-opacity=".08" stroke-width="6"/>
+  <g transform="translate(0 6)">
+    <!-- The trunk, then the crown: eight circles joined by fillets of radius 14. -->
+    <path d="M234 320C234 384 226 414 200 434H312C286 414 278 384 278 320Z" fill="url(#amber)" stroke="url(#amber)" stroke-width="8" stroke-linejoin="round"/>
+    <path d="M131.6 297.8A60 60 0 0 1 108.3 184.8A14 14 0 0 0 115.5 169.4A62 62 0 0 1 187.2 95A14 14 0 0 0 201.3 89.1A66 66 0 0 1 310.7 89.1A14 14 0 0 0 324.8 95A62 62 0 0 1 396.5 169.4A14 14 0 0 0 403.7 184.8A60 60 0 0 1 380.4 297.8A14 14 0 0 0 368.4 306.6A50 50 0 0 1 297.9 331.8A14 14 0 0 0 282.7 333A44 44 0 0 1 229.3 333A14 14 0 0 0 214.1 331.8A50 50 0 0 1 143.6 306.6A14 14 0 0 0 131.6 297.8z" fill="url(#amber)"/>
+    <!-- The limbs, cut out of the crown: a trunk and two branches, each ending in a node. -->
+    <g fill="none" stroke="#1b1a17" stroke-linecap="round">
+      <path d="M256 340V196" stroke-width="22"/>
+      <path d="M256 312L186 244M256 270L326 212" stroke-width="18"/>
+    </g>
+    <circle cx="256" cy="190" r="19" fill="#1b1a17"/>
+    <circle cx="182" cy="240" r="19" fill="#1b1a17"/>
+    <circle cx="330" cy="208" r="19" fill="#1b1a17"/>
+  </g>
+</svg>
