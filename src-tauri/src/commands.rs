@@ -16,7 +16,7 @@ use crate::harness::Usage;
 use crate::hub::{Hub, NewSession, Status};
 use crate::remote::Machine;
 use crate::search;
-use crate::store::{daemon_name, discover_clients, Client, Here, Host, Project, Session, Settings};
+use crate::store::{Client, Here, Host, Project, Session, Settings};
 use crate::util::{home_dir, new_id, slugify};
 
 type Res<T> = Result<T, String>;
@@ -53,7 +53,8 @@ fn done() -> Res<Reply> {
     Ok(Reply::Json(Value::Null))
 }
 
-/// The commands that change nothing the daemon keeps, which go on while it moves.
+/// The commands that change nothing the daemon keeps, which go on for a host
+/// while its sessions are handed to its own daemon.
 const READS: &[&str] = &[
     "get_state",
     "repo_info",
@@ -83,10 +84,11 @@ fn arg<T: DeserializeOwned>(args: &Value, key: &str) -> Res<T> {
 pub async fn dispatch(core: &Core, cmd: &str, args: Value) -> Res<Reply> {
     let hub = &core.hub;
     let a = &args;
-    // While the daemon moves, its state is being copied: a change now would
-    // not reach the machine it moves to. Only what reads may go on.
-    if hub.is_moving() && !READS.contains(&cmd) {
-        return Err("Oak's daemon is moving to another machine; try again once it has".into());
+    // While a host's sessions are handed to its own daemon, what this one
+    // keeps for it is being copied: a change now would not go along. Only
+    // what reads may go on there.
+    if !READS.contains(&cmd) && hub.held(a) {
+        return Err("this host's sessions are moving to its own daemon; try again in a moment".into());
     }
     match cmd {
         "get_state" => json_of(get_state(hub).await?),
@@ -323,8 +325,19 @@ pub async fn dispatch(core: &Core, cmd: &str, args: Value) -> Res<Reply> {
             hub.remove_host(&arg::<String>(a, "id")?).map_err(err)?;
             done()
         }
-        "name_daemon" => {
-            name_daemon(hub, &arg::<String>(a, "name")?)?;
+        // Handing a host's sessions to a daemon of its own (`handover.rs`): hold
+        // them, list what goes, and let go of it once that daemon has it.
+        "host_hold" => {
+            hub.host_hold(&arg::<String>(a, "host")?).await.map_err(|e| format!("{e:#}"))?;
+            done()
+        }
+        "host_release" => {
+            hub.host_release(&arg::<String>(a, "host")?);
+            done()
+        }
+        "host_part" => Ok(Reply::Json(hub.host_part(&arg::<String>(a, "host")?).map_err(err)?)),
+        "host_cede" => {
+            hub.host_cede(&arg::<String>(a, "host")?).map_err(|e| format!("{e:#}"))?;
             done()
         }
         // The folders in a directory on the daemon's machine or on a host, for
@@ -367,14 +380,12 @@ pub struct AppState {
     client_usage: HashMap<String, Usage>,
     /// Brain entries waiting for review, per project.
     brain_pending: HashMap<String, usize>,
-    /// The machine the daemon runs on, once it has moved from where Oak was first set up.
+    /// The host the daemon runs on. None on a computer, whose daemon is the app.
     machine: Option<Here>,
-    /// What the user calls this daemon, once they named it.
-    daemon_name: Option<String>,
 }
 
 async fn get_state(hub: &Arc<Hub>) -> Res<AppState> {
-    let (clients, hosts, default_client_id, settings, projects, sessions, data_dir, machine, daemon_name) = {
+    let (clients, hosts, default_client_id, settings, projects, sessions, data_dir, machine) = {
         let store = hub.store.lock().unwrap();
         (
             store.data.clients.clone(),
@@ -385,7 +396,6 @@ async fn get_state(hub: &Arc<Hub>) -> Res<AppState> {
             store.data.sessions.clone(),
             store.dir.to_string_lossy().into_owned(),
             store.data.here.clone(),
-            store.data.name.clone(),
         )
     };
     let mut views = Vec::with_capacity(projects.len());
@@ -418,20 +428,7 @@ async fn get_state(hub: &Arc<Hub>) -> Res<AppState> {
         client_usage,
         brain_pending: hub.brain_pending(),
         machine,
-        daemon_name,
     })
-}
-
-/// Call the daemon by a name, which tells it from another on the same host.
-fn name_daemon(hub: &Hub, name: &str) -> Res<()> {
-    let name = daemon_name(name).ok_or("give the daemon a name")?;
-    {
-        let mut store = hub.store.lock().unwrap();
-        store.data.name = Some(name);
-        store.save().map_err(err)?;
-    }
-    hub.emit_state();
-    Ok(())
 }
 
 // ---------------------------------------------------------------- projects
@@ -603,8 +600,9 @@ fn save_client(hub: &Hub, mut client: Client) -> Res<Client> {
     {
         let mut store = hub.store.lock().unwrap();
         if client.id.is_empty() {
-            let base = slugify(&client.name);
-            client.id = if base.is_empty() || store.client(&base).is_some() {
+            let slug = slugify(&client.name);
+            let base = store.own_id(&slug);
+            client.id = if slug.is_empty() || store.client(&base).is_some() {
                 format!("{base}-{}", &new_id()[..4])
             } else {
                 base
@@ -655,7 +653,8 @@ fn set_default_client(hub: &Hub, id: &str) -> Res<()> {
 /// Clients found on the daemon's machine that are not configured yet.
 fn discover(hub: &Hub) -> Vec<Client> {
     let store = hub.store.lock().unwrap();
-    discover_clients()
+    store
+        .found_clients()
         .into_iter()
         .filter(|c| {
             !store

@@ -34,6 +34,7 @@ use tokio::sync::Mutex as AsyncMutex;
 use crate::artifacts::{self, Made, Rules, ScratchFile, Shelf};
 use crate::brain::{self, Brain, Checked, Draft, Outcome, Proof, Provenance, Query};
 use crate::git;
+use crate::handover;
 use crate::harness::{self, Ask, Harness, McpServer, Moment, Signal, SpawnSpec, Usage};
 use crate::joining;
 use crate::keeper::{self, Said};
@@ -81,14 +82,12 @@ pub type Emit = Arc<dyn Fn(&str, Value) + Send + Sync>;
 
 pub struct Hub {
     emit: Emit,
-    /// The daemon is moving to another machine: no harness starts.
-    moving: AtomicBool,
+    /// The hosts whose sessions are being handed to a daemon of their own
+    /// (`handover.rs`): none of their harnesses starts meanwhile.
+    ceding: Mutex<HashSet<String>>,
     /// Oak is quitting: the harnesses carry on under their keepers, and an
     /// attachment that ends now says nothing about them.
     detaching: AtomicBool,
-    /// The daemon moved away and this hub is left behind: it saves nothing
-    /// and tells the interface nothing.
-    retired: AtomicBool,
     pub store: Mutex<Store>,
     lives: Mutex<HashMap<String, Arc<Live>>>,
     statuses: Mutex<HashMap<String, Status>>,
@@ -522,9 +521,8 @@ impl Hub {
             .unwrap_or_default();
         Arc::new(Hub {
             emit,
-            moving: AtomicBool::new(false),
+            ceding: Mutex::new(HashSet::new()),
             detaching: AtomicBool::new(false),
-            retired: AtomicBool::new(false),
             data_dir: store.dir.clone(),
             brains: Mutex::new(HashMap::new()),
             socket: Mutex::new(None),
@@ -551,11 +549,9 @@ impl Hub {
             .clone()
     }
 
-    /// Tell the interface something, unless this hub was left behind by a move.
+    /// Tell the interface something.
     fn send_event(&self, event: &str, payload: Value) {
-        if !self.retired.load(Ordering::SeqCst) {
-            (self.emit)(event, payload);
-        }
+        (self.emit)(event, payload);
     }
 
     pub fn emit_state(&self) {
@@ -860,8 +856,8 @@ impl Hub {
     // ---------------------------------------------------------------- process
 
     async fn spawn(self: &Arc<Self>, live: &Arc<Live>, inner: &mut Inner) -> Result<()> {
-        self.check_moving()?;
         let id = live.id.as_str();
+        self.check_held(id)?;
         // A harness that kept working while no Oak was attached is attached
         // to again, not started a second time on the same conversation.
         if let Some(checkpoint) = self.read_checkpoint(id) {
@@ -1300,10 +1296,6 @@ impl Hub {
     /// into its output this one acted, and what it knew then. Written whole,
     /// through a rename, so that a crash leaves the last one standing.
     fn checkpoint(&self, inner: &Inner) {
-        // A hub left behind by a move saves nothing.
-        if self.retired.load(Ordering::SeqCst) {
-            return;
-        }
         let (Some(kept), Some(proc)) = (inner.run.as_ref(), inner.proc.as_ref()) else { return };
         let checkpoint = Checkpoint {
             dir: kept.run.dir.clone(),
@@ -1452,7 +1444,7 @@ impl Hub {
             let mut wait = 2;
             loop {
                 tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
-                if hub.detaching.load(Ordering::SeqCst) || hub.is_retired() || hub.read_checkpoint(&id).is_none() {
+                if hub.detaching.load(Ordering::SeqCst) || hub.read_checkpoint(&id).is_none() {
                     return;
                 }
                 match hub.reattach_now(&id).await {
@@ -1622,7 +1614,7 @@ impl Hub {
 
     /// Start the harness process without sending anything.
     pub async fn start(self: &Arc<Self>, id: &str) -> Result<()> {
-        self.check_moving()?;
+        self.check_held(id)?;
         self.reach(id).await?;
         let live = self.live(id);
         let mut guard = live.inner.lock().await;
@@ -1642,7 +1634,7 @@ impl Hub {
     /// Deliver a prompt. `said` is set when Oak wrote the prompt for the user
     /// and holds the part that is the user's own words.
     async fn send_as(self: &Arc<Self>, id: &str, text: String, said: Option<String>) -> Result<()> {
-        self.check_moving()?;
+        self.check_held(id)?;
         self.reach(id).await?;
         self.match_brain(id).await;
         let live = self.live(id);
@@ -1972,7 +1964,7 @@ impl Hub {
     pub async fn queue(self: &Arc<Self>, id: &str, action: queue::Action) -> Result<()> {
         use queue::Action;
         if action.may_send() {
-            self.check_moving()?;
+            self.check_held(id)?;
             self.reach(id).await?;
             // As for any prompt: a harness that outlived the last Oak is attached
             // to first, and an idle one started with the wrong brain is replaced.
@@ -2284,34 +2276,6 @@ impl Hub {
         format!("wait until every session is done working ({list} still {})", if ids.len() == 1 { "is" } else { "are" })
     }
 
-    /// Get ready for the daemon to move: refuse while any conversation
-    /// works, else stop every harness and start none until `resume`. Waits
-    /// for them to exit, so that their logs are complete.
-    pub async fn quiesce(self: &Arc<Self>) -> Result<()> {
-        self.moving.store(true, Ordering::SeqCst);
-        // A prompt that got past `check_moving` just before shows as running by now.
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-        let busy = self.working();
-        if !busy.is_empty() {
-            self.moving.store(false, Ordering::SeqCst);
-            bail!("{}", self.working_message(&busy));
-        }
-        // Harnesses not attached to yet go too: what moves does not know them.
-        let mut ids: HashSet<String> = self.pids.lock().unwrap().keys().cloned().collect();
-        ids.extend(self.kept_ids());
-        for id in &ids {
-            self.stop(id).await;
-        }
-        // `stop` kills what is still there after 4 s.
-        for _ in 0..100 {
-            if self.pids.lock().unwrap().is_empty() && self.kept_ids().is_empty() {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        }
-        Ok(())
-    }
-
     /// The conversations with a harness noted, attached to or not.
     fn kept_ids(&self) -> Vec<String> {
         let Ok(entries) = std::fs::read_dir(self.data_dir.join(RUNS)) else { return Vec::new() };
@@ -2325,34 +2289,6 @@ impl Hub {
                 path.file_stem()?.to_str().map(str::to_string)
             })
             .collect()
-    }
-
-    /// The move did not happen: sessions run here again.
-    pub fn resume(&self) {
-        self.moving.store(false, Ordering::SeqCst);
-    }
-
-    pub fn is_retired(&self) -> bool {
-        self.retired.load(Ordering::SeqCst)
-    }
-
-    /// The daemon moved away: this hub stays quiet from now on.
-    pub fn retire(&self) {
-        self.moving.store(true, Ordering::SeqCst);
-        self.retired.store(true, Ordering::SeqCst);
-        self.store.lock().unwrap().data.retired = true;
-    }
-
-    /// The daemon is moving away, or has: what changes now would not go with it.
-    pub fn is_moving(&self) -> bool {
-        self.moving.load(Ordering::SeqCst)
-    }
-
-    fn check_moving(&self) -> Result<()> {
-        if self.moving.load(Ordering::SeqCst) {
-            bail!("Oak's daemon is moving to another machine; try again once it has");
-        }
-        Ok(())
     }
 
     /// Full event log plus live status, for (re)building a session view.
@@ -2476,7 +2412,8 @@ impl Hub {
                 let base = slugify(&name);
                 let taken = |id: &str| {
                     let store = self.store.lock().unwrap();
-                    // The daemon's own machine keeps its id for when the daemon moves on.
+                    // What a host's daemon makes ids from is the host's id here, which
+                    // must not read as another host's or as a client of this machine.
                     store.host(id).is_some()
                         || store.data.here.as_ref().is_some_and(|h| h.id == id)
                         || store.data.clients.iter().any(|c| c.id.starts_with(&format!("{id}-")))
@@ -2499,21 +2436,28 @@ impl Hub {
             uid: probe.uid,
             created_at: existing.as_ref().map(|h| h.created_at).unwrap_or_else(now_ms),
             default_client_id: existing.as_ref().and_then(|h| h.default_client_id.clone()),
+            daemon: existing.as_ref().is_some_and(|h| h.daemon),
         };
-        {
+        let host = {
             let mut store = self.store.lock().unwrap();
+            // It may have been given its own daemon while it was being probed.
+            let keeps_own = store.host(&host_id).is_some_and(|h| h.daemon);
+            let host = Host { daemon: keeps_own, ..host };
             let renamed = existing.as_ref().filter(|old| old.name != name).map(|old| format!(" on {}", old.name));
             for client in store.data.clients.iter_mut().filter(|c| c.host_id.as_deref() == Some(host_id.as_str())) {
                 if let Some(base) = renamed.as_deref().and_then(|suffix| client.name.strip_suffix(suffix)) {
                     client.name = format!("{base} on {name}");
                 }
             }
-            for client in clients_from(Some(&host), probe.claude, &probe.configs, probe.codex) {
-                let known = store.data.clients.iter().any(|c| {
-                    c.id == client.id || (c.host_id == client.host_id && c.kind == client.kind && c.env == client.env)
-                });
-                if !known {
-                    store.data.clients.push(client);
+            // A host that keeps its own sessions keeps its clients and its Home too.
+            if !keeps_own {
+                for client in clients_from(Some(&host), probe.claude, &probe.configs, probe.codex) {
+                    let known = store.data.clients.iter().any(|c| {
+                        c.id == client.id || (c.host_id == client.host_id && c.kind == client.kind && c.env == client.env)
+                    });
+                    if !known {
+                        store.data.clients.push(client);
+                    }
                 }
             }
             match store.data.hosts.iter_mut().find(|h| h.id == host_id) {
@@ -2521,9 +2465,12 @@ impl Hub {
                 Some(known) => *known = Host { default_client_id: known.default_client_id.take(), ..host.clone() },
                 None => store.data.hosts.push(host.clone()),
             }
-            store.home_on(&host);
+            if !keeps_own {
+                store.home_on(&host);
+            }
             store.save()?;
-        }
+            host
+        };
         self.remotes.lock().unwrap().insert(host_id, remote);
         self.host_looks.lock().unwrap().clear();
         self.emit_state();
@@ -2618,22 +2565,240 @@ impl Hub {
         pending
     }
 
-    // ---------------------------------------------------------------- joining
+    // ----------------------------------------------------------- handing over
 
-    /// Take in what a computer joining this daemon staged in
-    /// `.joining/<token>` of the data directory (`joining.rs`): its
-    /// conversations and artifacts first, so that a session listed here
-    /// always has its log, then its hosts, clients, projects and sessions,
-    /// then its brains. A brain of a project that has one here is merged
-    /// into it (`Brain::absorb`). Returns how much came.
+    /// The conversations of the projects on a host.
+    fn host_conversations(&self, host: &str) -> Vec<String> {
+        let store = self.store.lock().unwrap();
+        let projects: Vec<&str> =
+            store.data.projects.iter().filter(|p| p.host_id.as_deref() == Some(host)).map(|p| p.id.as_str()).collect();
+        store.data.sessions.iter().filter(|s| projects.contains(&s.project_id.as_str())).map(|s| s.id.clone()).collect()
+    }
+
+    /// The host a conversation works on, while that host's sessions are being
+    /// handed to its own daemon.
+    fn held_host(&self, id: &str) -> Option<String> {
+        let ceding = self.ceding.lock().unwrap();
+        if ceding.is_empty() {
+            return None;
+        }
+        let store = self.store.lock().unwrap();
+        let host = store.project(&store.session(id)?.project_id)?.host_id.clone()?;
+        ceding.contains(&host).then_some(host)
+    }
+
+    /// Fails while the conversation's host hands its sessions to its own daemon.
+    fn check_held(&self, id: &str) -> Result<()> {
+        if self.held_host(id).is_some() {
+            bail!("this host's sessions are moving to its own daemon; try again in a moment");
+        }
+        Ok(())
+    }
+
+    /// Whether a call is about a host whose sessions are being handed to its
+    /// own daemon: one of its sessions, projects or clients, or the host
+    /// itself. What changes there now would not go along.
+    pub fn held(&self, args: &Value) -> bool {
+        let ceding = self.ceding.lock().unwrap().clone();
+        if ceding.is_empty() {
+            return false;
+        }
+        let store = self.store.lock().unwrap();
+        let of_project = |id: &str| store.project(id).and_then(|p| p.host_id.clone());
+        let mut hosts: Vec<Option<String>> = Vec::new();
+        for key in ["id", "projectId"] {
+            if let Some(id) = args[key].as_str() {
+                hosts.push(store.session(id).and_then(|s| of_project(&s.project_id)));
+                hosts.push(of_project(id));
+                hosts.push(store.client(id).and_then(|c| c.host_id.clone()));
+                hosts.push(store.host(id).map(|h| h.id.clone()));
+            }
+        }
+        hosts.push(args["hostId"].as_str().map(str::to_string));
+        hosts.push(args["req"]["project_id"].as_str().and_then(of_project));
+        hosts.push(args["client"]["host_id"].as_str().map(str::to_string));
+        hosts.into_iter().flatten().any(|host| ceding.contains(&host))
+    }
+
+    /// Get a host's sessions ready to be handed to a daemon of its own:
+    /// refused while one of them works, else their harnesses stop, and none
+    /// starts until `host_release` or `host_cede`. A conversation resumes on
+    /// its next prompt, from that daemon.
+    pub async fn host_hold(self: &Arc<Self>, host: &str) -> Result<()> {
+        {
+            let store = self.store.lock().unwrap();
+            let known = store.host(host).ok_or_else(|| anyhow!("this host is no longer set up"))?;
+            if known.daemon {
+                bail!("{} already keeps its own sessions", known.name);
+            }
+        }
+        if !self.ceding.lock().unwrap().insert(host.to_string()) {
+            bail!("this host's sessions are already being handed over");
+        }
+        let held = self.hold(host).await;
+        if held.is_err() {
+            self.host_release(host);
+        }
+        held
+    }
+
+    async fn hold(self: &Arc<Self>, host: &str) -> Result<()> {
+        // A prompt that got past `check_held` just before shows as running by now.
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let ids = self.host_conversations(host);
+        // A harness that outlived the last Oak says whether it works only once it is attached to.
+        for id in ids.iter().filter(|id| self.has_run(id)) {
+            self.reattach_now(id).await.context("cannot tell whether a session there is working")?;
+        }
+        let busy: Vec<String> = self.working().into_iter().filter(|id| ids.contains(id)).collect();
+        if !busy.is_empty() {
+            bail!("{}", self.working_message(&busy));
+        }
+        let running: Vec<&String> = ids.iter().filter(|id| self.has_run(id)).collect();
+        for id in &running {
+            self.stop(id).await;
+        }
+        // `stop` kills what is still there after 4 s.
+        for _ in 0..100 {
+            if !running.iter().any(|id| self.has_run(id)) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        Ok(())
+    }
+
+    /// The hand-over did not happen: the host's sessions run from here again.
+    pub fn host_release(&self, host: &str) {
+        self.ceding.lock().unwrap().remove(host);
+    }
+
+    /// What this daemon keeps for a host, for that host's own daemon to take
+    /// in (`handover.rs`): its part of the state, the files in the data
+    /// directory that go with it (conversations, artifacts, brains), which
+    /// directory there each brain belongs to, and what the harnesses of its
+    /// clients said of themselves.
+    pub fn host_part(&self, host: &str) -> Result<Value> {
+        let part = self.store.lock().unwrap().data.part_on(host).ok_or_else(|| anyhow!("this host is no longer set up"))?;
+        let mut files: Vec<String> = Vec::new();
+        let mut keep = |file: String, dir: bool| {
+            let path = self.data_dir.join(&file);
+            if (dir && path.is_dir()) || (!dir && path.is_file()) {
+                files.push(file);
+            }
+        };
+        for session in part.sessions.iter().filter(|s| joining::plain_name(&s.id)) {
+            keep(format!("sessions/{}.jsonl", session.id), false);
+            keep(format!("artifacts/{}", session.id), true);
+        }
+        // The brains of its projects, and of directories there that were projects once.
+        let mut brains: Vec<String> = part.projects.iter().map(|p| p.id.clone()).collect();
+        let mut brain_paths: BTreeMap<String, String> = BTreeMap::new();
+        for (key, project) in self.brain_paths() {
+            if let Some(path) = handover::brain_key_there(&key, host) {
+                if !brains.contains(&project) {
+                    brains.push(project.clone());
+                }
+                brain_paths.insert(path, project);
+            }
+        }
+        for id in brains.iter().filter(|id| joining::plain_name(id)) {
+            keep(format!("brain/{id}.jsonl"), false);
+            keep(format!("brain/{id}.usage.jsonl"), false);
+        }
+        let ours = |id: &String| part.clients.iter().any(|c| &c.id == id);
+        let client_info: HashMap<String, Value> =
+            self.client_info.lock().unwrap().iter().filter(|&(id, _)| ours(id)).map(|(id, info)| (id.clone(), info.clone())).collect();
+        let client_usage: HashMap<String, Usage> =
+            self.client_usage.lock().unwrap().iter().filter(|&(id, _)| ours(id)).map(|(id, usage)| (id.clone(), usage.clone())).collect();
+        Ok(json!({
+            "state": part,
+            "files": files,
+            "brain_paths": brain_paths,
+            "client_info": client_info,
+            "client_usage": client_usage,
+        }))
+    }
+
+    /// The host's own daemon has taken in what `host_part` listed: let go of
+    /// it here. The host keeps its own sessions from now on (`Host::daemon`),
+    /// and what this daemon had of them is set aside in `handed-over`, a copy
+    /// nothing reads again.
+    pub fn host_cede(&self, host: &str) -> Result<()> {
+        let listed = self.host_part(host)?;
+        let files: Vec<String> = serde_json::from_value(listed["files"].clone()).unwrap_or_default();
+        let part: Data = serde_json::from_value(listed["state"].clone()).context("this host's part of the state cannot be read")?;
+        let aside = self.data_dir.join(handover::ASIDE).join(format!("{}-{}", slugify(host), now_ms()));
+        std::fs::create_dir_all(&aside).context("cannot set aside what was handed over")?;
+        std::fs::write(aside.join("state.json"), serde_json::to_vec_pretty(&part)?).context("cannot set aside what was handed over")?;
+        {
+            let mut store = self.store.lock().unwrap();
+            store.data.cede(host);
+            store.save()?;
+        }
+        // From here on the sessions are the host's daemon's: what is left here is a copy.
+        for session in &part.sessions {
+            self.lives.lock().unwrap().remove(&session.id);
+            self.statuses.lock().unwrap().remove(&session.id);
+            self.pids.lock().unwrap().remove(&session.id);
+            self.touched.lock().unwrap().remove(&session.id);
+            let _ = std::fs::remove_file(self.checkpoint_path(&session.id));
+        }
+        for project in &part.projects {
+            self.brains.lock().unwrap().remove(&project.id);
+            self.host_looks.lock().unwrap().remove(&project.id);
+        }
+        for file in &files {
+            let to = aside.join(file);
+            if let Some(parent) = to.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::rename(self.data_dir.join(file), to);
+        }
+        let mut paths = self.brain_paths();
+        let before = paths.len();
+        paths.retain(|key, _| handover::brain_key_there(key, host).is_none());
+        if paths.len() != before {
+            if let Ok(bytes) = serde_json::to_vec_pretty(&paths) {
+                let _ = std::fs::write(self.data_dir.join("brain").join("paths.json"), bytes);
+            }
+        }
+        {
+            let mut info = self.client_info.lock().unwrap();
+            let mut usage = self.client_usage.lock().unwrap();
+            for client in &part.clients {
+                info.remove(&client.id);
+                usage.remove(&client.id);
+            }
+            if let Ok(bytes) = serde_json::to_vec(&*info) {
+                let _ = std::fs::write(self.data_dir.join("client-info.json"), bytes);
+            }
+            if let Ok(bytes) = serde_json::to_vec(&*usage) {
+                let _ = std::fs::write(self.data_dir.join(USAGE_FILE), bytes);
+            }
+        }
+        self.remotes.lock().unwrap().remove(host);
+        self.host_release(host);
+        self.emit_state();
+        Ok(())
+    }
+
+    // -------------------------------------------------------------- taking in
+
+    /// Take in what a computer staged for this daemon in `.joining/<token>`
+    /// of the data directory, which is what it kept for this daemon's host
+    /// until now (`handover.rs`, `joining.rs`): its conversations and
+    /// artifacts first, so that a session listed here always has its log,
+    /// then its hosts, clients, projects and sessions, then its brains. A
+    /// brain of a project that has one here is merged into it
+    /// (`Brain::absorb`). Returns how much came.
     pub fn absorb(&self, token: &str) -> Result<Value> {
         if !token.chars().all(|c| c.is_ascii_alphanumeric()) || token.is_empty() {
-            bail!("that is not what a joining computer staged");
+            bail!("that is not what a computer staged for this daemon");
         }
-        self.check_moving()?;
         let staged = self.data_dir.join(joining::STAGING).join(token);
-        let text = std::fs::read_to_string(staged.join("state.json")).context("the joining computer's state did not arrive")?;
-        let other: Data = serde_json::from_str(&text).context("the joining computer's state cannot be read")?;
+        let text = std::fs::read_to_string(staged.join("state.json")).context("what the computer hands over did not arrive")?;
+        let other: Data = serde_json::from_str(&text).context("what the computer hands over cannot be read")?;
 
         let coming: Vec<String> = {
             let store = self.store.lock().unwrap();
@@ -2756,6 +2921,9 @@ impl Hub {
     /// Add a directory as a project: on this machine, or on a host when
     /// `host_id` names one. A directory already added is returned as it is.
     pub async fn add_project(&self, path: &str, host_id: Option<&str>) -> Result<Project> {
+        if let Some(host) = host_id.and_then(|id| self.store.lock().unwrap().host(id).cloned()).filter(|h| h.daemon) {
+            bail!("{} keeps its own sessions: its projects are added through its daemon", host.name);
+        }
         let machine = self.host_machine(host_id)?;
         let path = machine.canonical_dir(path).await?;
         let host_id = host_id.map(str::to_string);

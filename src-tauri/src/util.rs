@@ -72,25 +72,6 @@ where
     }
 }
 
-/// This machine's name on the network, or None when it has none.
-#[cfg(feature = "desktop")]
-pub fn hostname() -> Option<String> {
-    #[cfg(unix)]
-    {
-        let mut buf = [0u8; 256];
-        // SAFETY: the buffer outlives the call and its length is passed with it.
-        let ok = unsafe { libc::gethostname(buf.as_mut_ptr() as *mut libc::c_char, buf.len()) } == 0;
-        let end = buf.iter().position(|b| *b == 0).unwrap_or(buf.len());
-        let name = String::from_utf8_lossy(&buf[..end]).trim().to_string();
-        // "box.local" and "box.lan" are the same machine to the user.
-        let name = name.split('.').next().unwrap_or_default().to_string();
-        if ok && !name.is_empty() {
-            return Some(name);
-        }
-    }
-    None
-}
-
 /// A fingerprint of some bytes (64-bit FNV-1a). The same on every build and
 /// machine, which tells two copies of a binary apart; not for security.
 pub fn fingerprint(bytes: &[u8]) -> String {

@@ -1,10 +1,12 @@
 //! Oak's daemon: the hub without a window, which clients reach through a
 //! unix socket in its data directory.
 //!
-//! The app runs the hub itself while the daemon lives on this computer.
-//! Once it lives on a host, the app reaches it over ssh: `oak attach` there
-//! joins its stdio to the socket, and starts the daemon first when none
-//! runs. The daemon keeps working whether or not a client is connected.
+//! Every machine keeps its own sessions. On a computer the app runs the hub
+//! itself. A host runs this daemon, which the apps of the computers that
+//! added the host reach over ssh: `oak attach` there joins its stdio to the
+//! socket, and starts the daemon first when none runs. The daemon keeps
+//! working whether or not a client is connected, so a host's sessions carry
+//! on while every computer is off.
 //!
 //! Every line is one JSON object. A client sends `{id, cmd, args}`: the
 //! commands of `commands::dispatch`, and the daemon's own below. The daemon
@@ -18,15 +20,15 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::sync::{broadcast, mpsc, Notify};
+use tokio::sync::{broadcast, mpsc};
 
 use crate::commands::{self, Core, Reply};
 use crate::hub::{Emit, Hub};
-use crate::store::{self, Store};
+use crate::store::Store;
 
 /// What both ends of a connection must agree on. Bumped whenever a command
 /// or an event changes in a way the other end would misread.
-pub const PROTOCOL: u32 = 2;
+pub const PROTOCOL: u32 = 3;
 
 pub fn socket_path(dir: &Path) -> PathBuf {
     dir.join("daemon.sock")
@@ -59,13 +61,16 @@ pub fn build_of(path: &Path) -> String {
     std::fs::read(path).map(|bytes| crate::util::fingerprint(&bytes)).unwrap_or_default()
 }
 
-/// The first line the daemon sends on every connection. `name` is what the
-/// user calls the daemon, if they named it.
-fn hello(build: &str, name: Option<&str>) -> Value {
+/// The first line the daemon sends on every connection. `clients` counts
+/// the connections it has, this one among them, and `working` the sessions at
+/// work: an app replaces the daemon's build only when it is alone with an
+/// idle one.
+fn hello(build: &str, clients: usize, working: usize) -> Value {
     json!({ "hello": {
         "protocol": PROTOCOL,
         "build": build,
-        "name": name,
+        "clients": clients,
+        "working": working,
         "home": crate::util::home_dir(),
         // SAFETY: getuid has no preconditions and cannot fail.
         "uid": unsafe { libc::getuid() },
@@ -86,19 +91,13 @@ pub fn take_lock(dir: &Path) -> Option<std::fs::File> {
 
 /// Why there is no daemon to start in `dir`, if there is none.
 fn no_state(dir: &Path) -> Option<String> {
-    if dir.join("state.json").exists() {
-        return None;
-    }
-    Some(if store::moved_away(dir) {
-        format!("Oak's daemon moved from here to another machine ({})", dir.display())
-    } else {
-        format!("there is no Oak state in {}", dir.display())
-    })
+    (!dir.join("state.json").exists()).then(|| format!("there is no Oak state in {}", dir.display()))
 }
 
 /// `oak daemon [--data-dir <dir>]`: run the daemon until it is stopped. It
-/// only runs where there is a state to keep, so a machine the daemon moved
-/// away from does not start an empty one.
+/// only runs where there is a state to keep, which the app that gives a host
+/// its daemon writes first, so a connection to a host that has none does not
+/// start an empty one.
 pub fn main(args: &[String]) -> i32 {
     let dir = data_dir_arg(args);
     if let Some(why) = no_state(&dir) {
@@ -153,7 +152,6 @@ async fn run(dir: PathBuf, build: String) -> i32 {
         tokio::select! {
             _ = term.recv() => break,
             _ = int.recv() => break,
-            _ = daemon.exit.notified() => break,
             accepted = listener.accept() => match accepted {
                 Ok((stream, _)) => {
                     tokio::spawn(daemon.clone().serve(stream));
@@ -176,10 +174,7 @@ async fn run(dir: PathBuf, build: String) -> i32 {
 pub struct Daemon {
     pub core: Arc<Core>,
     events: broadcast::Sender<Arc<str>>,
-    dir: PathBuf,
     build: String,
-    /// Told when the daemon is to stop, after it moved away.
-    exit: Notify,
 }
 
 impl Daemon {
@@ -192,13 +187,12 @@ impl Daemon {
             // No client is connected: nobody to tell.
             let _ = sender.send(Arc::from(line));
         });
-        let dir = store.dir.clone();
         let hub = Hub::new(emit, store);
         hub.serve_tools();
         hub.watch_idle();
         // Harnesses that kept working while no daemon ran.
         hub.reattach_all();
-        Arc::new(Daemon { core: Core::new(hub), events, dir, build, exit: Notify::new() })
+        Arc::new(Daemon { core: Core::new(hub), events, build })
     }
 
     /// Talk to one client until it goes.
@@ -206,8 +200,7 @@ impl Daemon {
         let (read, mut write) = stream.into_split();
         let (tx, mut rx) = mpsc::unbounded_channel::<String>();
         let mut events = self.events.subscribe();
-        let name = self.core.hub.store.lock().unwrap().data.name.clone();
-        let _ = tx.send(hello(&self.build, name.as_deref()).to_string());
+        let _ = tx.send(hello(&self.build, self.events.receiver_count(), self.core.hub.working().len()).to_string());
         let writer = tokio::spawn(async move {
             while let Some(mut line) = rx.recv().await {
                 line.push('\n');
@@ -233,15 +226,8 @@ impl Daemon {
             })
         };
         let mut lines = BufReader::new(read).lines();
-        // This client began a move: if it goes before the move ends, the daemon carries on here.
-        let quiesced = Arc::new(std::sync::atomic::AtomicBool::new(false));
         while let Ok(Some(line)) = lines.next_line().await {
             let Ok(call) = serde_json::from_str::<Value>(&line) else { continue };
-            match call["cmd"].as_str() {
-                Some("daemon_quiesce") => quiesced.store(true, std::sync::atomic::Ordering::SeqCst),
-                Some("daemon_resume") | Some("daemon_retire") => quiesced.store(false, std::sync::atomic::Ordering::SeqCst),
-                _ => {}
-            }
             let daemon = self.clone();
             let tx = tx.clone();
             tokio::spawn(async move {
@@ -259,34 +245,13 @@ impl Daemon {
         // The client is gone: nothing more to tell it.
         forward.abort();
         writer.abort();
-        if quiesced.load(std::sync::atomic::Ordering::SeqCst) && !self.core.hub.is_retired() {
-            eprintln!("oak daemon: the client moving the daemon went away; sessions run here again");
-            self.core.hub.resume();
-        }
     }
 
     async fn answer(self: &Arc<Self>, cmd: &str, args: Value) -> Result<Reply, String> {
         let hub = &self.core.hub;
-        let done = || Ok(Reply::Json(Value::Null));
         match cmd {
-            // The move away begins: refused while a session works, else every
-            // harness stops and none starts until it is resumed.
-            "daemon_quiesce" => {
-                hub.quiesce().await.map_err(|e| e.to_string())?;
-                done()
-            }
-            // The move did not happen.
-            "daemon_resume" => {
-                hub.resume();
-                done()
-            }
-            // The state is on the machine the daemon moved to.
-            "daemon_retire" => {
-                self.retire().map_err(|e| e.to_string())?;
-                done()
-            }
-            // A computer joins: what it staged in the data directory becomes
-            // part of this daemon's state (`Hub::absorb`).
+            // What a computer kept for this host comes home: what it staged in the
+            // data directory becomes part of this daemon's state (`Hub::absorb`).
             "daemon_absorb" => {
                 let token = args["from"].as_str().unwrap_or_default().to_string();
                 let hub = hub.clone();
@@ -302,24 +267,6 @@ impl Daemon {
             }
             _ => commands::dispatch(&self.core, cmd, args).await,
         }
-    }
-
-    /// Leave the state here as moved, then stop. The daemon then does not
-    /// start here again, and what stays saves nothing.
-    fn retire(self: &Arc<Self>) -> Result<()> {
-        // Quiet first, so that no save brings the state back after it is set aside.
-        self.core.hub.retire();
-        let state = self.dir.join("state.json");
-        if state.exists() {
-            std::fs::rename(&state, self.dir.join(store::MOVED_STATE)).context("cannot set the state aside")?;
-        }
-        let daemon = self.clone();
-        // Long enough for the answer to reach the client.
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(300)).await;
-            daemon.exit.notify_one();
-        });
-        Ok(())
     }
 }
 
@@ -381,6 +328,7 @@ fn start_detached(dir: &Path, socket: &Path) -> Result<std::os::unix::net::UnixS
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::Data;
 
     fn scratch() -> PathBuf {
         let dir = std::env::temp_dir().join(format!("oak-daemon-{}", crate::util::new_id()));
@@ -392,8 +340,6 @@ mod tests {
     fn a_daemon_starts_only_where_there_is_a_state() {
         let dir = scratch();
         assert!(no_state(&dir).unwrap().starts_with("there is no Oak state"));
-        std::fs::write(dir.join(store::MOVED_STATE), "{}").unwrap();
-        assert!(no_state(&dir).unwrap().contains("moved from here"));
         std::fs::write(dir.join("state.json"), "{}").unwrap();
         assert_eq!(no_state(&dir), None);
         assert_eq!(data_dir_arg(&["--data-dir".into(), "/srv/oak".into()]), PathBuf::from("/srv/oak"));
@@ -441,12 +387,10 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn clients_call_commands_and_hear_events() {
-        let dir = scratch();
-        std::fs::write(dir.join("state.json"), "{}").unwrap();
-        let daemon = Daemon::start(Store::load(dir.clone()), "b1".into());
-        let socket = socket_path(&dir);
+    /// A daemon on the state in `dir`, serving its socket.
+    fn serve(dir: &Path) -> (Arc<Daemon>, PathBuf) {
+        let daemon = Daemon::start(Store::load(dir.to_path_buf()), "b1".into());
+        let socket = socket_path(dir);
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();
         let serving = daemon.clone();
         tokio::spawn(async move {
@@ -454,13 +398,23 @@ mod tests {
                 tokio::spawn(serving.clone().serve(stream));
             }
         });
+        (daemon, socket)
+    }
 
+    #[tokio::test]
+    async fn clients_call_commands_and_hear_events() {
+        let dir = scratch();
+        std::fs::write(dir.join("state.json"), "{}").unwrap();
+        let (_daemon, socket) = serve(&dir);
+
+        // Each client hears how many the daemon has, itself among them, and that none of its sessions works.
         let mut one = Client::connect(&socket).await;
         let hello = one.next().await;
         assert_eq!(hello["hello"]["protocol"], PROTOCOL);
         assert_eq!(hello["hello"]["build"], "b1");
+        assert_eq!((hello["hello"]["clients"].as_u64(), hello["hello"]["working"].as_u64()), (Some(1), Some(0)));
         let mut two = Client::connect(&socket).await;
-        assert!(two.next().await.get("hello").is_some());
+        assert_eq!(two.next().await["hello"]["clients"], 2);
 
         let state = one.call(1, "get_state", json!({})).await;
         assert_eq!(state["ok"]["data_dir"], dir.to_string_lossy().as_ref());
@@ -478,96 +432,167 @@ mod tests {
         let working = two.call(4, "daemon_working", Value::Null).await;
         assert_eq!(working["ok"]["ids"], json!([]));
         assert_eq!(working["ok"]["clients"], 2);
-
-        // A client that began a move and went away leaves the daemon working;
-        // until then, nothing may change what the move copies.
-        let mut three = Client::connect(&socket).await;
-        assert!(three.next().await.get("hello").is_some());
-        assert_eq!(three.call(1, "daemon_quiesce", Value::Null).await["ok"], Value::Null);
-        assert!(daemon.core.hub.is_moving());
-        let refused = one.call(7, "rename_project", json!({ "id": home, "name": "Lost" })).await;
-        assert!(refused["err"].as_str().unwrap().contains("moving"), "{refused}");
-        assert!(one.call(8, "get_state", json!({})).await.get("ok").is_some());
-        drop(three);
-        for _ in 0..50 {
-            if !daemon.core.hub.is_moving() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-        assert!(!daemon.core.hub.is_moving());
-
-        // Moving away: the state is set aside and the daemon stops.
-        assert_eq!(one.call(5, "daemon_quiesce", Value::Null).await["ok"], Value::Null);
-        assert_eq!(one.call(6, "daemon_retire", Value::Null).await["ok"], Value::Null);
-        assert!(store::moved_away(&dir));
-        tokio::time::timeout(Duration::from_secs(5), daemon.exit.notified()).await.unwrap();
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// A desktop's state: its own project and session, and the ones it keeps for the host `server`.
+    fn desktop() -> Value {
+        json!({
+            "clients": [
+                { "id": "claude", "name": "Claude", "kind": "claude", "command": "claude" },
+                { "id": "server-claude", "name": "Claude on server", "kind": "claude", "command": "claude", "host_id": "server" },
+            ],
+            "hosts": [{ "id": "server", "name": "server", "destination": "me@server", "home": "/home/jb", "created_at": 1 }],
+            "projects": [
+                { "id": "home", "name": "Home", "path": "/home/me", "home": true, "created_at": 1 },
+                { "id": "home-server", "name": "Home", "path": "/home/jb", "home": true, "created_at": 1, "host_id": "server" },
+                { "id": "app", "name": "app", "path": "/home/jb/app", "created_at": 1, "host_id": "server" },
+            ],
+            "sessions": [
+                { "id": "s1", "project_id": "home", "client_id": "claude", "title": "here", "cwd": "/home/me", "created_at": 1, "updated_at": 1 },
+                // Its log counts as read for artifacts, so that loading it asks nothing of the host.
+                { "id": "t1", "project_id": "app", "client_id": "server-claude", "title": "there", "cwd": "/home/jb/app", "created_at": 1, "updated_at": 1,
+                  "artifacts_scanned": true },
+            ],
+            // No session is archived for its age while a test runs.
+            "settings": { "archive_after_days": 0 },
+        })
+    }
+
     #[tokio::test]
-    async fn a_named_daemon_takes_in_what_a_joining_computer_staged() {
-        let dir = scratch();
-        std::fs::write(dir.join("state.json"), "{}").unwrap();
-        let daemon = Daemon::start(Store::load(dir.clone()), "b1".into());
-        let socket = socket_path(&dir);
-        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
-        let serving = daemon.clone();
-        tokio::spawn(async move {
-            while let Ok((stream, _)) = listener.accept().await {
-                tokio::spawn(serving.clone().serve(stream));
-            }
-        });
-
-        // A daemon has no name until it is given one; every client then hears it.
-        let mut one = Client::connect(&socket).await;
-        assert_eq!(one.next().await["hello"]["name"], Value::Null);
-        assert!(one.call(1, "name_daemon", json!({ "name": " \n" })).await["err"].is_string());
-        assert_eq!(one.call(2, "name_daemon", json!({ "name": "  the\thome one\n" })).await["ok"], Value::Null);
-        assert_eq!(one.call(3, "get_state", json!({})).await["ok"]["daemon_name"], "the home one");
-        assert_eq!(std::fs::read_to_string(dir.join(store::NAME_FILE)).unwrap(), "the home one\n");
-        let mut two = Client::connect(&socket).await;
-        assert_eq!(two.next().await["hello"]["name"], "the home one");
-
-        // A laptop stages its state, a conversation and a brain.
-        let staged = dir.join(crate::joining::STAGING).join("t1");
-        std::fs::create_dir_all(staged.join("sessions")).unwrap();
-        std::fs::create_dir_all(staged.join("brain")).unwrap();
-        let state = json!({
-            "hosts": [{ "id": "laptop", "name": "laptop", "destination": "me@laptop", "home": "/Users/me", "created_at": 1 }],
-            "clients": [{ "id": "laptop-claude", "name": "Claude on laptop", "kind": "claude", "command": "claude", "host_id": "laptop" }],
-            "projects": [{ "id": "notes", "name": "notes", "path": "/Users/me/notes", "created_at": 1, "host_id": "laptop" }],
-            "sessions": [{
-                "id": "t1", "project_id": "notes", "client_id": "laptop-claude", "title": "first",
-                "cwd": "/Users/me/notes", "created_at": 1, "updated_at": 1
-            }],
-        });
-        std::fs::write(staged.join("state.json"), state.to_string()).unwrap();
-        std::fs::write(staged.join("sessions/t1.jsonl"), "{\"seq\":1}\n").unwrap();
-        std::fs::write(staged.join("brain/notes.jsonl"), "").unwrap();
-        std::fs::write(staged.join("brain/paths.json"), "{\"laptop:/Users/me/notes\": \"notes\"}").unwrap();
-        std::fs::write(staged.join("client-info.json"), "{\"laptop-claude\": {\"models\": []}}").unwrap();
-
-        assert!(one.call(4, "daemon_absorb", json!({ "from": "../t1" })).await["err"].is_string());
-        let came = one.call(5, "daemon_absorb", json!({ "from": "t1" })).await;
-        assert_eq!(came["ok"], json!({ "sessions": 1, "projects": 1, "hosts": 1, "brains": 1 }), "{came}");
-        {
-            let store = daemon.core.hub.store.lock().unwrap();
-            let session = store.session("t1").unwrap();
-            assert_eq!((session.project_id.as_str(), session.client_id.as_str()), ("notes", "laptop-claude"));
-            assert_eq!(store.project("notes").unwrap().host_id.as_deref(), Some("laptop"));
-            // The laptop has its Home, as every host does.
-            assert!(store.project("home-laptop").is_some_and(|p| p.home && p.path == "/Users/me"));
+    async fn a_computer_hands_a_hosts_sessions_to_the_hosts_own_daemon() {
+        // The computer: what it keeps for the host has a conversation, an artifact and a brain.
+        let ours = scratch();
+        for sub in ["sessions", "artifacts/t1", "brain"] {
+            std::fs::create_dir_all(ours.join(sub)).unwrap();
         }
-        assert_eq!(std::fs::read_to_string(dir.join("sessions/t1.jsonl")).unwrap(), "{\"seq\":1}\n");
-        assert!(dir.join("brain/notes.jsonl").exists());
+        std::fs::write(ours.join("state.json"), desktop().to_string()).unwrap();
+        std::fs::write(ours.join("sessions/s1.jsonl"), "{\"seq\":1}\n").unwrap();
+        std::fs::write(ours.join("sessions/t1.jsonl"), "{\"seq\":2}\n").unwrap();
+        std::fs::write(ours.join("artifacts/t1/plan.md"), "# plan").unwrap();
+        std::fs::write(ours.join("brain/app.jsonl"), "").unwrap();
+        std::fs::write(ours.join("brain/paths.json"), "{\"server:/home/jb/app\": \"app\", \"/home/me/oak\": \"oak\"}").unwrap();
+        std::fs::write(ours.join("client-info.json"), "{\"server-claude\": {\"models\": []}, \"claude\": {\"models\": []}}").unwrap();
+        let (computer, socket) = serve(&ours);
+        let mut app = Client::connect(&socket).await;
+        assert!(app.next().await.get("hello").is_some());
+
+        // Held, the host's sessions take no changes, while this computer's own go on.
+        assert_eq!(app.call(1, "host_hold", json!({ "host": "server" })).await["ok"], Value::Null);
+        assert!(app.call(2, "host_hold", json!({ "host": "server" })).await["err"].as_str().unwrap().contains("already"));
+        let refused = app.call(3, "rename_session", json!({ "id": "t1", "title": "lost" })).await;
+        assert!(refused["err"].as_str().unwrap().contains("own daemon"), "{refused}");
+        assert!(app.call(4, "add_project", json!({ "path": "/tmp", "hostId": "server" })).await["err"].is_string());
+        assert_eq!(app.call(5, "rename_session", json!({ "id": "s1", "title": "kept" })).await["ok"], Value::Null);
+        assert!(app.call(6, "load_session", json!({ "id": "t1" })).await.get("ok").is_some());
+
+        // What goes: its part of the state, as its own machine's, with the files that belong to it.
+        let part = app.call(7, "host_part", json!({ "host": "server" })).await["ok"].clone();
+        let mut files: Vec<String> = serde_json::from_value(part["files"].clone()).unwrap();
+        files.sort();
+        assert_eq!(files, ["artifacts/t1", "brain/app.jsonl", "sessions/t1.jsonl"]);
+        assert_eq!(part["brain_paths"], json!({ "/home/jb/app": "app" }));
+        assert_eq!(part["client_info"], json!({ "server-claude": { "models": [] } }));
+        assert_eq!(part["state"]["here"]["id"], "server");
+        assert_eq!(part["state"]["sessions"].as_array().unwrap().len(), 1);
+
+        // The host's daemon, as an app starts it there: only told which host it is on.
+        let theirs = scratch();
+        let told = json!({ "here": { "id": "server", "name": "server", "destination": "me@server" }, "settings": { "archive_after_days": 0 } });
+        std::fs::write(theirs.join("state.json"), told.to_string()).unwrap();
+        let (host, host_socket) = serve(&theirs);
+        let mut link = Client::connect(&host_socket).await;
+        assert!(link.next().await.get("hello").is_some());
+        let before = link.call(1, "get_state", json!({})).await["ok"].clone();
+        assert_eq!(before["machine"]["id"], "server");
+        assert!(before["projects"].as_array().unwrap().iter().any(|p| p["id"] == "home-server" && p["host_id"].is_null()));
+
+        // The files are copied into its staging (here by hand; over ssh in the app), and it takes them in.
+        let staged = theirs.join(crate::joining::STAGING).join("t0k3n");
+        for file in &files {
+            let (from, to) = (ours.join(file), staged.join(file));
+            std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+            if from.is_dir() {
+                std::fs::create_dir_all(&to).unwrap();
+                for entry in std::fs::read_dir(&from).unwrap().flatten() {
+                    std::fs::copy(entry.path(), to.join(entry.file_name())).unwrap();
+                }
+            } else {
+                std::fs::copy(&from, &to).unwrap();
+            }
+        }
+        std::fs::write(staged.join("state.json"), part["state"].to_string()).unwrap();
+        std::fs::write(staged.join("brain/paths.json"), part["brain_paths"].to_string()).unwrap();
+        std::fs::write(staged.join("client-info.json"), part["client_info"].to_string()).unwrap();
+        assert!(link.call(2, "daemon_absorb", json!({ "from": "../t0k3n" })).await["err"].is_string());
+        let came = link.call(3, "daemon_absorb", json!({ "from": "t0k3n" })).await;
+        assert_eq!(came["ok"]["sessions"], 1, "{came}");
+        {
+            let store = host.core.hub.store.lock().unwrap();
+            let session = store.session("t1").unwrap();
+            assert_eq!((session.project_id.as_str(), session.client_id.as_str()), ("app", "server-claude"));
+            assert!(store.project("app").is_some_and(|p| p.host_id.is_none() && p.path == "/home/jb/app"));
+            assert!(store.project("home-server").is_some_and(|p| p.home && p.host_id.is_none()));
+            assert!(store.client("server-claude").is_some_and(|c| c.host_id.is_none() && c.name == "Claude"));
+            assert!(store.data.hosts.is_empty());
+        }
+        assert_eq!(std::fs::read_to_string(theirs.join("sessions/t1.jsonl")).unwrap(), "{\"seq\":2}\n");
+        assert_eq!(std::fs::read_to_string(theirs.join("artifacts/t1/plan.md")).unwrap(), "# plan");
+        assert!(theirs.join("brain/app.jsonl").exists());
         let paths: std::collections::HashMap<String, String> =
-            serde_json::from_str(&std::fs::read_to_string(dir.join("brain/paths.json")).unwrap()).unwrap();
-        assert_eq!(paths["laptop:/Users/me/notes"], "notes");
-        assert!(daemon.core.hub.client_info.lock().unwrap().contains_key("laptop-claude"));
+            serde_json::from_str(&std::fs::read_to_string(theirs.join("brain/paths.json")).unwrap()).unwrap();
+        assert_eq!(paths["/home/jb/app"], "app");
+        assert!(host.core.hub.client_info.lock().unwrap().contains_key("server-claude"));
         assert!(!staged.exists());
         // What is staged goes once: there is nothing left to take in again.
-        assert!(one.call(6, "daemon_absorb", json!({ "from": "t1" })).await["err"].is_string());
+        assert!(link.call(4, "daemon_absorb", json!({ "from": "t0k3n" })).await["err"].is_string());
+
+        // Only now does the computer let go: the host keeps its own sessions, and a copy is set aside here.
+        assert_eq!(app.call(8, "host_cede", json!({ "host": "server" })).await["ok"], Value::Null);
+        {
+            let store = computer.core.hub.store.lock().unwrap();
+            assert!(store.session("t1").is_none() && store.session("s1").is_some());
+            assert!(store.project("app").is_none() && store.project("home-server").is_none() && store.project("home").is_some());
+            assert!(store.client("server-claude").is_none() && store.client("claude").is_some());
+            assert!(store.host("server").is_some_and(|h| h.daemon));
+        }
+        assert!(!ours.join("sessions/t1.jsonl").exists() && ours.join("sessions/s1.jsonl").exists());
+        assert!(!ours.join("artifacts/t1").exists() && !ours.join("brain/app.jsonl").exists());
+        let aside = std::fs::read_dir(ours.join(crate::handover::ASIDE)).unwrap().flatten().next().unwrap().path();
+        assert_eq!(std::fs::read_to_string(aside.join("sessions/t1.jsonl")).unwrap(), "{\"seq\":2}\n");
+        assert_eq!(std::fs::read_to_string(aside.join("artifacts/t1/plan.md")).unwrap(), "# plan");
+        let kept: Data = serde_json::from_str(&std::fs::read_to_string(aside.join("state.json")).unwrap()).unwrap();
+        assert_eq!(kept.sessions.len(), 1);
+        let paths: std::collections::HashMap<String, String> =
+            serde_json::from_str(&std::fs::read_to_string(ours.join("brain/paths.json")).unwrap()).unwrap();
+        assert_eq!(paths.keys().collect::<Vec<_>>(), ["/home/me/oak"]);
+        assert!(!computer.core.hub.client_info.lock().unwrap().contains_key("server-claude"));
+        // The hold is over, the host is no longer run from here, and reloading the state keeps it so.
+        assert_eq!(app.call(9, "rename_session", json!({ "id": "s1", "title": "after" })).await["ok"], Value::Null);
+        assert!(app.call(10, "add_project", json!({ "path": "/tmp", "hostId": "server" })).await["err"].as_str().unwrap().contains("keeps its own"));
+        assert!(app.call(11, "host_hold", json!({ "host": "server" })).await["err"].as_str().unwrap().contains("keeps its own"));
+        let reloaded = Store::load(ours.clone());
+        assert!(reloaded.project("home-server").is_none() && reloaded.host("server").is_some_and(|h| h.daemon));
+        let _ = std::fs::remove_dir_all(ours);
+        let _ = std::fs::remove_dir_all(theirs);
+    }
+
+    #[tokio::test]
+    async fn a_hold_that_is_released_changes_nothing() {
+        let dir = scratch();
+        std::fs::write(dir.join("state.json"), desktop().to_string()).unwrap();
+        let (daemon, socket) = serve(&dir);
+        let mut app = Client::connect(&socket).await;
+        assert!(app.next().await.get("hello").is_some());
+        assert!(app.call(1, "host_hold", json!({ "host": "nowhere" })).await["err"].is_string());
+        assert_eq!(app.call(2, "host_hold", json!({ "host": "server" })).await["ok"], Value::Null);
+        assert!(app.call(3, "rename_project", json!({ "id": "app", "name": "x" })).await["err"].is_string());
+        assert_eq!(app.call(4, "host_release", json!({ "host": "server" })).await["ok"], Value::Null);
+        assert_eq!(app.call(5, "rename_project", json!({ "id": "app", "name": "renamed" })).await["ok"], Value::Null);
+        let store = daemon.core.hub.store.lock().unwrap();
+        assert_eq!(store.project("app").unwrap().name, "renamed");
+        assert!(store.session("t1").is_some() && !store.host("server").unwrap().daemon);
+        drop(store);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

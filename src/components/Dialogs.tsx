@@ -11,7 +11,7 @@ import { modelsFor, oneShotClients } from '../lib/oneshot';
 import { KeysDialog } from './KeyBar';
 import { AddProject } from './AddProject';
 import { SearchBox } from './Search';
-import { NameDaemon, SettingsDialog } from './Settings';
+import { SettingsDialog } from './Settings';
 import { EnterMark, Modal } from './ui';
 
 /**
@@ -294,7 +294,7 @@ function OneShot({ projectId }: { projectId: string }) {
 export function Dialogs() {
   const dialog = useStore((s) => s.dialog);
   const setDialog = useStore((s) => s.setDialog);
-  if (!dialog) return <NameDaemon />;
+  if (!dialog) return null;
   if (dialog.type === 'new-session') return <NewSession projectId={dialog.projectId} discovery={dialog.discovery} />;
   if (dialog.type === 'oneshot') return <OneShot projectId={dialog.projectId} />;
   if (dialog.type === 'settings') return <SettingsDialog start={dialog.tab} />;

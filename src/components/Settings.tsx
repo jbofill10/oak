@@ -2,12 +2,12 @@ import { useEffect, useState } from 'react';
 import { Plus, RefreshCw, Star, Trash2, X } from 'lucide-react';
 import { api } from '../api';
 import { useStore } from '../store';
-import type { Client, DaemonCheck, Defaults, FoundDaemon, HarnessInfo, Host, JoinCheck, ModelInfo } from '../types';
-import { clientsOn, hostName, localName, machineDefault } from '../lib/hosts';
+import type { Client, Defaults, HarnessInfo, Host, ModelInfo } from '../types';
+import { HERE, clientsOn, machineDefault } from '../lib/hosts';
 import { relPath } from '../lib/format';
 import { planName, usageLine } from '../lib/usage';
 import { KIND_NAMES, MODES, effortChoices, effortLabel, modelLabel, type Choice } from '../lib/modes';
-import { EnterMark, IconButton, Keys, Modal } from './ui';
+import { IconButton, Keys, Modal } from './ui';
 
 const BLANK: Client = { id: '', name: '', kind: 'claude', command: 'claude', args: [], env: {} };
 
@@ -29,7 +29,6 @@ function parseEnv(text: string): Record<string, string> {
 function ClientForm({ client, onDone }: { client: Client; onDone: () => void }) {
   const fail = useStore((s) => s.fail);
   const hosts = useStore((s) => s.app?.hosts ?? []);
-  const daemon = useStore((s) => s.daemon);
   const [name, setName] = useState(client.name);
   const [command, setCommand] = useState(client.command);
   const [args, setArgs] = useState(client.args.join(' '));
@@ -44,10 +43,10 @@ function ClientForm({ client, onDone }: { client: Client; onDone: () => void }) 
       {/* Where the harness is installed. One already in use stays where its sessions run. */}
       {hosts.length > 0 && !client.id && (
         <select className="input" aria-label="Installed on" value={hostId} onChange={(e) => setHostId(e.target.value)}>
-          <option value="">On {localName(daemon)}</option>
+          <option value="">On {HERE}</option>
           {hosts.map((h) => (
             <option key={h.id} value={h.id}>
-              On {hostName(daemon, h)}
+              On {h.name}
             </option>
           ))}
         </select>
@@ -84,7 +83,6 @@ function ClientForm({ client, onDone }: { client: Client; onDone: () => void }) 
 
 function Clients() {
   const app = useStore((s) => s.app);
-  const daemon = useStore((s) => s.daemon);
   const infos = useStore((s) => s.infos);
   const usages = useStore((s) => s.usages);
   const fail = useStore((s) => s.fail);
@@ -112,7 +110,7 @@ function Clients() {
           const choice = clientsOn(app, hostId).length > 1;
           const isDefault = machineDefault(app, hostId)?.id === c.id;
           const host = hostId ? app?.hosts.find((h) => h.id === hostId) : undefined;
-          const machine = host ? hostName(daemon, host) : localName(daemon);
+          const machine = host ? host.name : HERE;
           return editing?.id === c.id ? (
             <ClientForm key={c.id} client={c} onDone={() => setEditing(null)} />
           ) : (
@@ -227,236 +225,115 @@ function HostForm({ host, onDone }: { host: Partial<Host>; onDone: () => void })
   );
 }
 
-/** How a daemon found on a host is named in a sentence. */
-function daemonCalled(found: { name: string | null }): string {
-  return found.name ? `the daemon ${found.name}` : 'a daemon with no name';
-}
-
 /**
- * The daemons living on each of `hosts`, by host id, looked for over ssh from
- * this computer when the list is first shown and whenever a host in it
- * changes. A host that does not answer has none to show.
+ * Where a host's sessions are kept, in its row. A host gets a daemon of its
+ * own, which Oak installs there: its sessions then carry on while this
+ * computer is off. Until it has one, or where it cannot run one, they run
+ * from this computer.
  */
-function useFoundDaemons(hosts: { id: string; destination: string }[]): [Record<string, FoundDaemon[]>, (id: string) => void] {
-  const [found, setFound] = useState<Record<string, FoundDaemon[]>>({});
-  const look = (id: string) => {
-    api.daemonFound(id).then(
-      (list) => setFound((f) => ({ ...f, [id]: list })),
-      () => setFound((f) => ({ ...f, [id]: [] })),
-    );
-  };
-  const key = hosts.map((h) => `${h.id} ${h.destination}`).join('\n');
-  useEffect(() => {
-    for (const host of hosts) look(host.id);
-    // `key` says which hosts there are and how they are reached.
-  }, [key]);
-  return [found, look];
-}
-
-/**
- * Joining a daemon that lives on a host: this app becomes one of its clients.
- * What the app's own daemon holds until then goes along and is taken in by
- * that daemon, so every computer that joined shows the same sessions.
- */
-function JoinForm(props: { hostId: string; where: string; found: FoundDaemon; onDone: () => void }) {
-  const { hostId, where, found, onDone } = props;
+function HostDaemonLine({ host }: { host: Host }) {
   const daemon = useStore((s) => s.daemon);
   const fail = useStore((s) => s.fail);
-  const [check, setCheck] = useState<JoinCheck | null>(null);
-  const [called, setCalled] = useState('');
-  const [name, setName] = useState('');
-  const [destination, setDestination] = useState('');
-  const [busy, setBusy] = useState<'check' | 'join' | null>(null);
-  // An app that is a daemon's client already has nothing of its own to bring: it only changes daemons.
-  const switching = !!daemon?.host;
-  const look = (leftName?: string, leftDestination?: string) => {
-    setBusy('check');
-    setCheck(null);
-    api
-      .daemonJoinCheck(hostId, found.dir, called.trim() || undefined, leftName, leftDestination)
-      .then((c) => {
-        setCheck(c);
-        setName(c.left_name);
-        setDestination(c.left_destination);
-      }, fail)
-      .finally(() => setBusy(null));
+  const [asked, setAsked] = useState(false);
+  const step = daemon?.busy?.host === host.id ? daemon.busy.step : null;
+  const run = (e: React.MouseEvent, what: Promise<void>) => {
+    e.stopPropagation();
+    setAsked(true);
+    what.catch(fail).finally(() => setAsked(false));
   };
-  useEffect(() => {
-    look();
-    // Asked once, when the form opens; "Check again" asks after that.
-  }, []);
-  const unnamed = check ? !check.daemon_name : !found.name;
-  const blocked = !check || check.blockers.length > 0 || (unnamed && !called.trim());
-  const join = () => {
-    setBusy('join');
-    const goesBy = check?.daemon_name ?? called.trim();
-    api
-      .daemonJoin(hostId, found.dir, unnamed ? called.trim() : undefined, name, destination)
-      .then(() => {
-        useStore.setState({ toast: `This app now uses the daemon ${goesBy} on ${where}.` });
-        onDone();
-      }, fail)
-      .finally(() => setBusy(null));
-  };
+  if (step) return <div className="client-detail host-daemon">{step}…</div>;
+  if (!host.daemon) {
+    const why = daemon?.failed[host.id];
+    return (
+      <div className="client-detail host-daemon">
+        <span>
+          Its sessions run from this computer, which has to be on with Oak open for them to be looked after.
+          {why ? ` It has no daemon of its own yet: ${why}.` : ' With a daemon of its own they carry on without it.'}
+        </span>
+        <button type="button" className="btn" disabled={asked || !!daemon?.busy} onClick={(e) => run(e, api.daemonAdopt(host.id))}>
+          {asked ? 'Setting it up…' : 'Give it its own daemon'}
+        </button>
+      </div>
+    );
+  }
+  const link = daemon?.hosts[host.id];
+  const old = link?.outdated || link?.stale;
   return (
-    <div className="client-form">
-      <div className="field-hint">
-        {switching
-          ? `This app leaves the daemon it uses now and shows the sessions of ${daemonCalled(found)} on ${where} instead.`
-          : `This app becomes a client of ${daemonCalled(found)} on ${where} and shows the sessions it keeps, as every computer that joins it does. It joins only while no session here is working.`}
-      </div>
-      {unnamed && (
-        <>
-          <input
-            className="input"
-            placeholder="A name for the daemon, such as home"
-            aria-label="The daemon's name"
-            value={called}
-            onChange={(e) => setCalled(e.target.value)}
-            autoFocus
-          />
-          <div className="field-hint">It has no name yet. A name tells it from another daemon on {where}.</div>
-        </>
-      )}
-      {!switching && check && (
-        <>
-          <div className="row">
-            <input
-              className="input"
-              placeholder="Name"
-              aria-label="This computer, as the daemon will know it"
-              value={name}
-              onChange={(e) => setName(e.target.value)}
-            />
-            <input
-              className="input mono"
-              placeholder="me@machine, or empty"
-              aria-label={`How ${where} reaches this computer over ssh`}
-              value={destination}
-              spellCheck={false}
-              onChange={(e) => setDestination(e.target.value)}
-            />
-          </div>
-          <div className="field-hint">
-            What the daemon will call this computer, and how {where} reaches it with ssh. Leave the second empty if it
-            cannot: projects on this computer then stay listed, but their sessions cannot run until you set it under
-            Hosts.
-          </div>
-        </>
-      )}
-      {busy === 'check' && <div className="field-hint">Asking the daemon on {where}…</div>}
-      {check && (
-        <ul className="daemon-checks">
-          {check.blockers.map((b) => (
-            <li key={b} className="daemon-blocker">
-              {b}
-            </li>
-          ))}
-          {check.warnings.map((w) => (
-            <li key={w} className="daemon-warning">
-              {w}
-            </li>
-          ))}
-          {check.brings.map((b) => (
-            <li key={b}>{b}</li>
-          ))}
-        </ul>
-      )}
-      {busy === 'join' && daemon?.moving && <div className="field-hint">{daemon.moving}…</div>}
-      <div className="modal-actions">
-        <button type="button" className="btn" onClick={onDone} disabled={busy === 'join'}>
-          Cancel
+    <div className="client-detail host-daemon">
+      <span>
+        Keeps its own sessions: they carry on while this computer is off or Oak is closed.
+        {link && !link.connected && !link.outdated && (link.error ? ` Out of reach now: ${link.error}.` : ' Connecting…')}
+        {link?.outdated && ' Its daemon runs another version of Oak, which this app cannot talk to.'}
+        {link?.stale && !link.outdated && " Its daemon runs another build than this app's."}
+      </span>
+      {old && (
+        <button
+          type="button"
+          className="btn"
+          disabled={asked || !!daemon?.busy || !daemon?.installable}
+          onClick={(e) => run(e, api.daemonUpdate(host.id))}
+        >
+          {asked ? 'Updating…' : 'Update its daemon'}
         </button>
-        <button type="button" className="btn" disabled={busy !== null} onClick={() => look(name, destination)}>
-          Check again
-        </button>
-        <button type="button" className="btn primary" disabled={busy !== null || blocked} onClick={join}>
-          {busy === 'join' ? 'Joining…' : check?.warnings.length ? 'Join anyway' : 'Join'}
-        </button>
-      </div>
+      )}
     </div>
-  );
-}
-
-/** The daemons found on a host, each with a way to join it. */
-function FoundDaemons(props: { found: FoundDaemon[]; onJoin: (found: FoundDaemon) => void; disabled?: boolean }) {
-  return (
-    <>
-      {props.found.map((d) => (
-        <div className="client-detail daemon-found" key={d.dir}>
-          <span>{d.name ? `Oak daemon ${d.name} lives here` : 'An Oak daemon with no name lives here'}</span>
-          {d.current ? (
-            <span>· this app uses it</span>
-          ) : (
-            <button
-              type="button"
-              className="btn"
-              disabled={props.disabled}
-              onClick={(e) => {
-                e.stopPropagation();
-                props.onJoin(d);
-              }}
-            >
-              Join
-            </button>
-          )}
-        </div>
-      ))}
-    </>
   );
 }
 
 function Hosts() {
   const app = useStore((s) => s.app);
-  const daemon = useStore((s) => s.daemon);
   const fail = useStore((s) => s.fail);
+  const confirm = useStore((s) => s.setDialog);
   const [editing, setEditing] = useState<Partial<Host> | null>(null);
   const [checking, setChecking] = useState<string | null>(null);
-  // The daemon picked to join, and the host it is on.
-  const [joining, setJoining] = useState<{ host: Host; found: FoundDaemon } | null>(null);
   const hosts = app?.hosts ?? [];
-  // This computer is not somewhere to look for a daemon to join.
-  const [found, lookFor] = useFoundDaemons(hosts.filter((h) => h.id !== daemon?.self_id));
   const check = (host: Host) => {
     setChecking(host.id);
     api
       .saveHost(host)
-      .then(() => lookFor(host.id))
       .catch(fail)
       .finally(() => setChecking(null));
   };
+  // A host that keeps its own sessions is only forgotten here: they stay on it, with its daemon.
+  const forget = (host: Host) =>
+    confirm({
+      type: 'confirm',
+      title: `Remove ${host.name}?`,
+      body: `${host.name} keeps its own sessions, and goes on keeping them: they are no longer shown here until you add the host again.`,
+      action: 'Remove host',
+      onConfirm: () => api.removeHost(host.id).catch(fail),
+    });
   return (
     <>
       <p className="modal-text">
         A host is another machine you reach with ssh, such as a server. Add a project there and its sessions run on
         it: the harness, git and the session's worktree are on the host, and the conversation, diffs and brain show
-        here as for any session. Oak signs in the way ssh does in a terminal, with your keys, agent and ~/.ssh/config,
-        and never asks for a password. Where an Oak daemon already lives on a host, this app can join it and show the
-        same sessions as every other computer that did.
+        here as for any session. Each host keeps its own sessions, with an Oak daemon that Oak installs there, so they
+        carry on while this computer is off or Oak is closed; another computer that adds the host shows the same
+        sessions. Oak signs in the way ssh does in a terminal, with your keys, agent and ~/.ssh/config, and never asks
+        for a password.
       </p>
       <div className="clients">
         {hosts.map((h) => {
           const clients = (app?.clients ?? []).filter((c) => c.host_id === h.id);
-          // Its Home goes with it; other projects have to be removed first.
+          // Its Home goes with it; other projects have to be removed first, unless the host keeps them itself.
           const projects = (app?.projects ?? []).filter((p) => p.host_id === h.id && !p.home).length;
-          if (joining?.host.id === h.id) {
-            return <JoinForm key={h.id} hostId={h.id} where={h.name} found={joining.found} onDone={() => setJoining(null)} />;
-          }
+          const held = projects > 0 && !h.daemon;
           return editing?.id === h.id ? (
             <HostForm key={h.id} host={h} onDone={() => setEditing(null)} />
           ) : (
             <div className="client" key={h.id} onClick={() => setEditing(h)}>
               <div className="client-main">
-                <div className="client-name">{h.id === daemon?.self_id ? `${h.name} (this computer)` : h.name}</div>
+                <div className="client-name">{h.name}</div>
                 <div className="client-detail mono">
-                  {h.destination || 'no ssh address: the daemon cannot reach it'}
+                  {h.destination}
                   {h.home ? ` · ${h.home}` : ''}
                 </div>
                 <div className="client-detail">
                   {clients.length ? clients.map((c) => c.name).join(', ') : 'No harness found there'}
                   {projects ? ` · ${projects} ${projects === 1 ? 'project' : 'projects'}` : ''}
                 </div>
-                <FoundDaemons found={found[h.id] ?? []} onJoin={(d) => setJoining({ host: h, found: d })} disabled={!!daemon?.moving} />
+                <HostDaemonLine host={h} />
               </div>
               <IconButton
                 title="Connect again and look for harnesses installed since"
@@ -469,11 +346,12 @@ function Hosts() {
                 <RefreshCw size={13} className={checking === h.id ? 'is-spinning' : ''} />
               </IconButton>
               <IconButton
-                title={projects ? 'Remove its projects first' : 'Remove host'}
-                disabled={projects > 0}
+                title={held ? 'Remove its projects first' : 'Remove host'}
+                disabled={held}
                 onClick={(e) => {
                   e.stopPropagation();
-                  api.removeHost(h.id).catch(fail);
+                  if (h.daemon) forget(h);
+                  else api.removeHost(h.id).catch(fail);
                 }}
               >
                 <Trash2 size={13} />
@@ -489,296 +367,6 @@ function Hosts() {
         </button>
       </div>
     </>
-  );
-}
-
-// ---- daemon -----------------------------------------------------------------
-
-/**
- * Where Oak's daemon lives, and moving it. The daemon is what keeps the
- * sessions: on this computer it is this app; on a host it runs there by
- * itself and the app connects to it over ssh.
- */
-function Daemon() {
-  const app = useStore((s) => s.app);
-  const daemon = useStore((s) => s.daemon);
-  const fail = useStore((s) => s.fail);
-  // The machine picked to move to: a host's id, null for this computer, undefined for none.
-  const [target, setTarget] = useState<string | null | undefined>(undefined);
-  const [check, setCheck] = useState<DaemonCheck | null>(null);
-  const [name, setName] = useState('');
-  const [destination, setDestination] = useState('');
-  // What the daemon is called: as it is now, and as it would be once moved.
-  const [called, setCalled] = useState(app?.daemon_name ?? '');
-  const [moveCalled, setMoveCalled] = useState('');
-  const [busy, setBusy] = useState<'check' | 'move' | 'update' | 'name' | null>(null);
-  // Another daemon on the host this one lives on, picked to join instead.
-  const [joining, setJoining] = useState<FoundDaemon | null>(null);
-  const [found] = useFoundDaemons(daemon?.host && daemon.connected ? [daemon.host] : []);
-  const known = app?.daemon_name ?? '';
-  useEffect(() => setCalled(known), [known]);
-  if (!app || !daemon) return null;
-
-  // Where it lives now: a host's id, or null for this computer.
-  const current = daemon.host?.id ?? null;
-  const here = daemon.host ? daemon.host.name : 'this computer';
-  const places: { id: string | null; name: string }[] = [
-    { id: null, name: 'This computer' },
-    ...(daemon.host ? [{ id: daemon.host.id, name: daemon.host.name }] : []),
-    ...app.hosts.filter((h) => h.id !== daemon.self_id).map((h) => ({ id: h.id, name: h.name })),
-  ];
-  const targetName = places.find((p) => p.id === target)?.name ?? '';
-  const there = target === null ? 'this computer' : targetName;
-
-  const look = (to: string | null, leftName?: string, leftDestination?: string, daemonName?: string) => {
-    setBusy('check');
-    setCheck(null);
-    api
-      .daemonCheck(to, leftName, leftDestination, daemonName)
-      .then((c) => {
-        setCheck(c);
-        setName(c.left_name);
-        setDestination(c.left_destination);
-        setMoveCalled(c.daemon_name ?? '');
-      }, fail)
-      .finally(() => setBusy(null));
-  };
-  const rename = () => {
-    setBusy('name');
-    api
-      .nameDaemon(called.trim())
-      .catch(fail)
-      .finally(() => setBusy(null));
-  };
-  const pick = (to: string | null) => {
-    if (to === current) {
-      setTarget(undefined);
-      setCheck(null);
-      return;
-    }
-    setTarget(to);
-    look(to);
-  };
-  const move = () => {
-    if (target === undefined) return;
-    setBusy('move');
-    api
-      .daemonMove(target, name, destination, moveCalled.trim() || undefined)
-      .then(() => {
-        setTarget(undefined);
-        setCheck(null);
-        useStore.setState({ toast: `Oak's daemon now lives on ${there}.` });
-      }, fail)
-      .finally(() => setBusy(null));
-  };
-  const update = () => {
-    setBusy('update');
-    api
-      .daemonUpdate()
-      .catch(fail)
-      .finally(() => setBusy(null));
-  };
-  const blocked = !check || check.blockers.length > 0;
-
-  return (
-    <>
-      <p className="modal-text">
-        The daemon keeps your sessions: it runs their harnesses and keeps their conversations, artifacts and brains. On
-        this computer it is this app; its harnesses keep working when Oak quits, and Oak reconnects to them when you
-        open it again. On a host it runs there by itself, and Oak connects to it over ssh when you open it.
-      </p>
-      <div className="field">
-        <label>The daemon lives on</label>
-        <div className="choices">
-          {places.map((p) => (
-            <button
-              type="button"
-              key={p.id ?? 'here'}
-              className={`choice ${(target === undefined ? current : target) === p.id ? 'on' : ''}`}
-              disabled={busy === 'move'}
-              onClick={() => pick(p.id)}
-            >
-              {p.name}
-              {p.id === current && target !== undefined ? ' (now)' : ''}
-            </button>
-          ))}
-        </div>
-        <div className="field-hint">
-          {daemon.host
-            ? daemon.connected
-              ? `Connected to the daemon${known ? ` ${known}` : ''} on ${daemon.host.name} (${daemon.host.destination}).`
-              : `Not connected to the daemon on ${daemon.host.name}${daemon.error ? `: ${daemon.error}` : '.'}`
-            : places.length > 1
-              ? 'Pick a host to move the daemon there, or join a daemon that lives on one under Hosts.'
-              : 'Add a host first, under Hosts, to move the daemon there or to join one that lives there.'}
-        </div>
-        {daemon.host && !joining && (
-          <FoundDaemons found={(found[daemon.host.id] ?? []).filter((d) => !d.current)} onJoin={setJoining} disabled={busy !== null} />
-        )}
-        {daemon.host && joining && (
-          <JoinForm hostId={daemon.host.id} where={daemon.host.name} found={joining} onDone={() => setJoining(null)} />
-        )}
-        {daemon.host && (daemon.stale || daemon.outdated) && (
-          <div className="daemon-update">
-            <span className="field-hint">
-              {daemon.outdated
-                ? `The daemon on ${daemon.host.name} runs another version of Oak, which this app cannot talk to.`
-                : `The daemon on ${daemon.host.name} runs another build than this app's.`}{' '}
-              Updating restarts it: turns that are running stop, and conversations resume when next prompted.
-            </span>
-            <button type="button" className="btn" onClick={update} disabled={busy !== null || !daemon.installable}>
-              {busy === 'update' ? 'Updating…' : `Update the daemon on ${daemon.host.name}`}
-            </button>
-          </div>
-        )}
-      </div>
-
-      <div className="field">
-        <label>Its name</label>
-        <div className="row">
-          <input
-            className="input"
-            placeholder="Such as home"
-            aria-label="The daemon's name"
-            value={called}
-            onChange={(e) => setCalled(e.target.value)}
-          />
-          <button type="button" className="btn" disabled={busy !== null || !called.trim() || called.trim() === known} onClick={rename}>
-            {busy === 'name' ? 'Saving…' : 'Save'}
-          </button>
-        </div>
-        <div className="field-hint">
-          What this daemon is called. On a host, the name tells it from another daemon there, for you and for every
-          computer that joins it.
-        </div>
-      </div>
-
-      {target !== undefined && (
-        <div className="field">
-          <label>Move it to {there}</label>
-          <div className="field-hint">
-            It moves only while no session is working. What moves: your projects, sessions, conversations, artifacts and
-            brains. Worktrees stay on the machines their projects are on, which the daemon reaches over ssh from{' '}
-            {there}. {here === 'this computer' ? 'This computer' : here} keeps a copy set aside, which a move back
-            replaces.
-          </div>
-          <div className="row">
-            <input
-              className="input"
-              placeholder="Name"
-              aria-label={`${here}, as ${there} will know it`}
-              value={name}
-              onChange={(e) => setName(e.target.value)}
-            />
-            <input
-              className="input mono"
-              placeholder="me@machine, or empty"
-              aria-label={`How ${there} reaches ${here} over ssh`}
-              value={destination}
-              spellCheck={false}
-              onChange={(e) => setDestination(e.target.value)}
-            />
-          </div>
-          <div className="field-hint">
-            What {there} will call {here}, and how it reaches it with ssh. Leave the second empty if it cannot: projects
-            on {here} then stay listed, but their sessions cannot run until you set it under Hosts.
-          </div>
-          {target !== null && (
-            <>
-              <input
-                className="input"
-                placeholder="A name for the daemon, such as home"
-                aria-label="The daemon's name once it lives there"
-                value={moveCalled}
-                onChange={(e) => setMoveCalled(e.target.value)}
-              />
-              <div className="field-hint">
-                What the daemon is called on {there}. Another computer joins it by this name, and a daemon that already
-                lives there keeps its own.
-              </div>
-            </>
-          )}
-          {busy === 'check' && <div className="field-hint">Checking {there}…</div>}
-          {check && (
-            <ul className="daemon-checks">
-              {check.blockers.map((b) => (
-                <li key={b} className="daemon-blocker">
-                  {b}
-                </li>
-              ))}
-              {check.warnings.map((w) => (
-                <li key={w} className="daemon-warning">
-                  {w}
-                </li>
-              ))}
-              {!check.blockers.length && !check.warnings.length && <li>Nothing stands in the way.</li>}
-            </ul>
-          )}
-          {busy === 'move' && daemon.moving && <div className="field-hint">{daemon.moving}…</div>}
-          <div className="modal-actions">
-            <button
-              type="button"
-              className="btn"
-              disabled={busy !== null}
-              onClick={() => look(target, name, destination, moveCalled.trim() || undefined)}
-            >
-              Check again
-            </button>
-            <button type="button" className="btn primary" disabled={busy !== null || blocked} onClick={move}>
-              {busy === 'move' ? 'Moving…' : check?.warnings.length ? `Move to ${there} anyway` : `Move to ${there}`}
-            </button>
-          </div>
-        </div>
-      )}
-    </>
-  );
-}
-
-/** The prompt for a name was put off: it is not shown again while the app runs. */
-let nameLater = false;
-
-/**
- * Asks for a name when the app reaches a daemon on a host that has none: one
- * moved there before daemons had names, or moved without one. Shown while no
- * other dialog is open.
- */
-export function NameDaemon() {
-  const app = useStore((s) => s.app);
-  const daemon = useStore((s) => s.daemon);
-  const fail = useStore((s) => s.fail);
-  const [name, setName] = useState('');
-  const [busy, setBusy] = useState(false);
-  const [, redraw] = useState(0);
-  if (!app || !daemon?.host || !daemon.connected || daemon.moving || app.daemon_name || nameLater) return null;
-  const later = () => {
-    nameLater = true;
-    redraw((n) => n + 1);
-  };
-  const save = () => {
-    if (!name.trim() || busy) return;
-    setBusy(true);
-    api
-      .nameDaemon(name.trim())
-      .catch(fail)
-      .finally(() => setBusy(false));
-  };
-  return (
-    <Modal title="Name this daemon" onClose={later} onEnter={save} width={420}>
-      <p className="modal-text">
-        Oak's daemon on {daemon.host.name} has no name yet. A name tells it from another daemon on the same host, for
-        you and for every computer that joins it.
-      </p>
-      <input className="input" placeholder="Such as home" aria-label="The daemon's name" value={name} onChange={(e) => setName(e.target.value)} autoFocus />
-      <div className="modal-actions">
-        <button type="button" className="btn" onClick={later}>
-          Not now
-        </button>
-        <button type="button" className="btn primary" disabled={!name.trim() || busy} onClick={save}>
-          {busy ? 'Saving…' : 'Save'}
-          <EnterMark />
-        </button>
-      </div>
-    </Modal>
   );
 }
 
@@ -1134,7 +722,6 @@ const TABS = [
   ['sessions', 'Sessions'],
   ['clients', 'Clients'],
   ['hosts', 'Hosts'],
-  ['daemon', 'Daemon'],
 ] as const;
 
 export function SettingsDialog({ start }: { start?: (typeof TABS)[number][0] }) {
@@ -1160,7 +747,6 @@ export function SettingsDialog({ start }: { start?: (typeof TABS)[number][0] }) 
       {tab === 'sessions' && <Sessions />}
       {tab === 'clients' && <Clients />}
       {tab === 'hosts' && <Hosts />}
-      {tab === 'daemon' && <Daemon />}
       <div className="modal-actions">
         <button type="button" className="btn primary" onClick={close}>
           Done

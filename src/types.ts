@@ -23,6 +23,12 @@ export interface Host {
   created_at: number;
   /** The client new sessions on this host start on, as the user picked it. Unset is its first client. */
   default_client_id?: string | null;
+  /**
+   * The host keeps its own sessions: an Oak daemon there runs them and keeps their records, so
+   * they carry on while this computer is off or Oak is closed. Without one, its sessions run from
+   * this computer over ssh.
+   */
+  daemon?: boolean;
 }
 
 /** A folder in a directory listing. */
@@ -292,92 +298,42 @@ export interface AppState {
   client_usage: Record<string, Usage>;
   /** Brain entries the user has to act on, per project. */
   brain_pending: Record<string, number>;
-  /** The machine the daemon runs on, once it has moved from where Oak was first set up. */
+  /** The host the daemon that answered runs on. Null for this computer's, which is the app. */
   machine: Here | null;
-  /** What the user calls this daemon, which tells it from another on the same host. Null until they name it. */
-  daemon_name: string | null;
 }
 
-/** The machine a daemon runs on, as the other machines know it. */
+/** The host a daemon runs on, as the computer that set the daemon up there calls it. */
 export interface Here {
-  /** The id it goes by among the hosts once the daemon runs elsewhere. */
   id: string;
   name: string;
-  /** What ssh connects to from the other machines; empty when they cannot. */
+  /** What ssh connects to from that computer. */
   destination: string;
 }
 
-/** A host Oak's daemon lives on, as this computer reaches it. */
-export interface DaemonHost {
-  id: string;
-  name: string;
-  destination: string;
-  home: string;
-  /** The daemon's data directory there, when it is not the first daemon on the host. */
-  dir?: string;
-}
-
-/** Where Oak's daemon lives and how the app stands with it. */
-export interface DaemonStatus {
-  /** The host the daemon lives on; null while it lives on this computer, in this app. */
-  host: DaemonHost | null;
-  /** This computer's id among the daemon's hosts while it lives elsewhere. */
-  self_id: string | null;
+/** How this app stands with the daemon of one host that keeps its own sessions. */
+export interface HostDaemon {
   connected: boolean;
+  /** Why the last try to connect failed, or that the connection dropped. */
   error: string | null;
-  /** The daemon speaks another protocol than this app: it has to be updated. */
+  /** The daemon speaks another protocol than this app: it has to be updated to be used. */
   outdated: boolean;
   /** The daemon runs another build than the one this app would install. */
   stale: boolean;
+}
+
+/**
+ * Where the daemons of the hosts stand. Every machine keeps its own sessions: this computer's
+ * daemon is the app itself, and each host that can run one has its own.
+ */
+export interface DaemonStatus {
+  /** Each host that keeps its own sessions, by its id. */
+  hosts: Record<string, HostDaemon>;
+  /** Why the last try to give a host its own daemon failed, by host id. */
+  failed: Record<string, string>;
   /** The processor of the daemon this app can install on a host, if it has one. */
   installable: string | null;
-  /** What a move of the daemon is doing now. */
-  moving: string | null;
-}
-
-/** What moving the daemon would meet. */
-export interface DaemonCheck {
-  /** What stops the move. */
-  blockers: string[];
-  /** What the move would change that is worth knowing first. */
-  warnings: string[];
-  /** The name the machine the daemon leaves will go by. */
-  left_name: string;
-  /** How the machine the daemon moves to will reach the one it leaves. */
-  left_destination: string;
-  target_name: string;
-  /** The name the daemon would go by there, if it has or is given one. */
-  daemon_name: string | null;
-  /** The daemons that live on the target already. One there means this one goes beside it, under its own name. */
-  found: { dir: string; name: string | null }[];
-}
-
-/** A daemon living on a host. A host can hold several, told apart by their names. */
-export interface FoundDaemon {
-  /** Its data directory there. */
-  dir: string;
-  /** What the user called it, if they did. */
-  name: string | null;
-  /** This app is one of its clients. */
-  current: boolean;
-}
-
-/** What joining a daemon on a host would meet, and what would come along. */
-export interface JoinCheck {
-  /** What stops it. */
-  blockers: string[];
-  /** What it would change that is worth knowing first. */
-  warnings: string[];
-  /** What of this computer comes along, in sentences. */
-  brings: string[];
-  /** The name the daemon goes by, if it has one. */
-  daemon_name: string | null;
-  /** The name this computer will go by to that daemon. Empty for an app that only changes daemons. */
-  left_name: string;
-  /** How the daemon's machine will reach this computer. */
-  left_destination: string;
-  /** The name of the machine the daemon lives on. */
-  target_name: string;
+  /** The host that is being given its daemon, or whose daemon is being updated, and what that is doing now. */
+  busy: { host: string; step: string } | null;
 }
 
 // ---- project brain ---------------------------------------------------------

@@ -1,10 +1,12 @@
-//! The app's connection to its daemon while the daemon lives on a host.
+//! The app's connection to a daemon that is not the app itself: the daemon
+//! of a host that keeps its own sessions, one link per host.
 //!
 //! Over ssh, `oak attach` on the host joins the connection to the daemon's
 //! socket (`daemon.rs`). A call waits for its answer, and events go to the
 //! window as they come. When the connection drops, the calls waiting fail
 //! and the link connects again, waiting longer between tries; once back it
-//! has the window read everything anew, since it missed what happened.
+//! has the window read everything anew, since it missed what happened. The
+//! daemon and its sessions carry on meanwhile.
 
 use anyhow::{anyhow, bail, Context, Result};
 use base64::Engine;
@@ -48,6 +50,8 @@ type Answer = Result<Reply, String>;
 
 pub struct Link {
     via: Via,
+    /// Which daemon this is, as a sentence names it: "the daemon on server".
+    whose: String,
     emit: Emit,
     /// The connection's way out while there is one, with the connection's number.
     tx: Mutex<Option<(u64, mpsc::UnboundedSender<String>)>>,
@@ -65,12 +69,18 @@ pub struct Link {
 /// How long a call waits for the link to be up before it fails.
 const WAIT_UP: Duration = Duration::from_secs(20);
 
+/// How long it waits when the last try to connect failed: the host is most
+/// likely off or out of reach, and whoever asked should hear so soon.
+const WAIT_DOWN: Duration = Duration::from_secs(4);
+
 impl Link {
-    /// Start connecting, and keep connected until `close`.
-    pub fn open(via: Via, emit: Emit) -> Arc<Link> {
+    /// Start connecting, and keep connected until `close`. `whose` names the
+    /// daemon in what a failed call says.
+    pub fn open(via: Via, whose: &str, emit: Emit) -> Arc<Link> {
         let (state, _) = watch::channel(LinkState::default());
         let link = Arc::new(Link {
             via,
+            whose: whose.to_string(),
             emit,
             tx: Mutex::new(None),
             connections: AtomicU64::new(0),
@@ -98,10 +108,12 @@ impl Link {
         self.fail_pending("the app left this daemon");
     }
 
-    /// Wait until the link is up, or `WAIT_UP` has passed.
+    /// Wait until the link is up, or `WAIT_UP` has passed: `WAIT_DOWN` when
+    /// it is down after a try that failed.
     pub async fn wait_up(&self) -> Result<(), String> {
         let mut state = self.state.subscribe();
-        let up = matches!(tokio::time::timeout(WAIT_UP, state.wait_for(|s| s.connected || s.outdated)).await, Ok(Ok(_)));
+        let limit = if self.state.borrow().error.is_some() { WAIT_DOWN } else { WAIT_UP };
+        let up = matches!(tokio::time::timeout(limit, state.wait_for(|s| s.connected || s.outdated)).await, Ok(Ok(_)));
         if up && self.state.borrow().connected {
             Ok(())
         } else {
@@ -127,7 +139,7 @@ impl Link {
             self.pending.lock().unwrap().remove(&id);
             return Err(self.why_down());
         }
-        answer.await.unwrap_or_else(|_| Err("lost the connection to the daemon".into()))
+        answer.await.unwrap_or_else(|_| Err(format!("lost the connection to {}", self.whose)))
     }
 
     /// A call that answers a value.
@@ -141,8 +153,8 @@ impl Link {
     fn why_down(&self) -> String {
         let state = self.state.borrow();
         match &state.error {
-            Some(error) => format!("Oak's daemon is out of reach: {error}"),
-            None => "Oak is still connecting to its daemon".to_string(),
+            Some(error) => format!("Oak cannot reach {}: {error}", self.whose),
+            None => format!("Oak is still connecting to {}", self.whose),
         }
     }
 
@@ -163,7 +175,7 @@ impl Link {
         while !self.closed.load(Ordering::SeqCst) {
             let result = self.connection().await;
             self.tx.lock().unwrap().take();
-            self.fail_pending("lost the connection to the daemon");
+            self.fail_pending(&format!("lost the connection to {}", self.whose));
             let error = match result {
                 Ok(()) => {
                     wait = 1;
@@ -328,7 +340,7 @@ mod tests {
         let heard: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let ears = heard.clone();
         let emit: Emit = Arc::new(move |event: &str, _payload: Value| ears.lock().unwrap().push(event.to_string()));
-        let link = Link::open(Via::Socket(socket.clone()), emit);
+        let link = Link::open(Via::Socket(socket.clone()), "the daemon", emit);
         link.wait_up().await.unwrap();
         assert!(link.state().connected);
         assert_eq!(link.state().hello.unwrap()["protocol"], PROTOCOL);

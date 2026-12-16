@@ -49,14 +49,14 @@ const PERSIST_SECS: u32 = 600;
 
 /// How many commands Oak runs at once over one connection: under sshd's
 /// default `MaxSessions` of 10, with room left for the few that are not
-/// counted (a daemon's link, the copies of a move).
+/// counted (the link to a host's daemon, the copies of a hand-over).
 const PER_CONNECTION: usize = 8;
 
 /// ssh's own exit code: the connection failed, whatever the command was.
 pub const SSH_FAILED: i32 = 255;
 
 /// Where Oak keeps what it needs on a host (worktrees, snapshot indexes,
-/// and the daemon once it lives there), given the home directory there.
+/// and the host's own daemon), given the home directory there.
 /// `OAK_HOST_DATA_DIR`, a path on the hosts, overrides it, so that a test
 /// instance leaves the hosts' own Oak data alone.
 pub fn data_dir(home: &str) -> PathBuf {

@@ -9,7 +9,7 @@
 #
 # The release holds two binaries: `oak`, the app, and `oak-daemon`, the same
 # crate without its window (`--no-default-features`), built static for musl so
-# that it runs on any x86_64 Linux host the app moves its daemon to, whatever
+# that it runs on any x86_64 Linux host the app gives a daemon to, whatever
 # its libc and with no GUI libraries.
 #
 # Both run on Oak's own BuildKit there, which caps its memory (4 GB) and CPUs

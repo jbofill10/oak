@@ -87,7 +87,7 @@ export type Dialog =
   | { type: 'new-session'; projectId: string; discovery?: boolean }
   /** The one-shot form: a model and a description, and the session is off. */
   | { type: 'oneshot'; projectId: string }
-  | { type: 'settings'; tab?: 'general' | 'sessions' | 'clients' | 'hosts' | 'daemon' }
+  | { type: 'settings'; tab?: 'general' | 'sessions' | 'clients' | 'hosts' }
   /** `hostId` null is this machine; left out, the form asks which machine. */
   | { type: 'add-project'; hostId?: string | null }
   /** `commands` opens it on the list of commands instead of the sessions. */
@@ -174,7 +174,7 @@ interface Store extends Prefs {
   /** The theme actually in effect once "system" is resolved. */
   appearance: 'light' | 'dark';
   app: AppState | null;
-  /** Where Oak's daemon lives and how the app stands with it. */
+  /** How the app stands with the daemon of each host that keeps its own sessions. */
   daemon: DaemonStatus | null;
   statuses: Record<string, Status>;
   /** Where each session's branch stands, by session id; tabs go by their session's. */
@@ -225,7 +225,7 @@ interface Store extends Prefs {
 
   init: () => Promise<void>;
   refresh: () => Promise<void>;
-  /** Ask the app again where its daemon lives and whether it is connected. */
+  /** Ask the app again how it stands with the hosts' daemons. */
   loadDaemon: () => Promise<void>;
   /** Read every open conversation again from the daemon, after missing what it said. */
   resync: () => Promise<void>;
@@ -430,7 +430,13 @@ export const useStore = create<Store>((set, get) => ({
 
   loadDaemon: async () => {
     try {
-      set({ daemon: await api.daemonStatus() });
+      const before = get().daemon;
+      const daemon = await api.daemonStatus();
+      set({ daemon });
+      // A host that was being given its own daemon has it now.
+      const given = before?.busy && !daemon.busy && !before.hosts[before.busy.host] && daemon.hosts[before.busy.host] ? before.busy.host : null;
+      const name = given && get().app?.hosts.find((h) => h.id === given)?.name;
+      if (name) set({ toast: `${name} now keeps its own sessions: they carry on while Oak is closed.` });
     } catch (e) {
       get().fail(e);
     }

@@ -45,17 +45,25 @@ pub struct Host {
     /// they start on the host's first client.
     #[serde(default)]
     pub default_client_id: Option<String>,
+    /// The host keeps its own sessions: an Oak daemon there runs them and
+    /// keeps their projects, clients, conversations and brains, whether or
+    /// not this computer is on (`handover.rs`). This state then holds none of
+    /// them, only how the host is reached.
+    #[serde(default)]
+    pub daemon: bool,
 }
 
-/// The machine the daemon keeping this state runs on, as the other machines
-/// know it. Unset until the daemon first moves: it then runs where Oak was
-/// first set up, which has no other name than this computer.
+/// The machine the daemon keeping this state runs on, when that is a host:
+/// what the computer that set the daemon up there calls it. Unset on a
+/// computer, whose daemon is the app.
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 pub struct Here {
-    /// The id it goes by among the hosts once the daemon runs elsewhere.
+    /// The id the host goes by on the computer that set its daemon up. What
+    /// the daemon makes ids from (its Home, its clients) carries it, so that
+    /// they differ from the ids that computer's own daemon gives out.
     pub id: String,
     pub name: String,
-    /// What ssh connects to from the other machines. Empty when they cannot.
+    /// What ssh connects to from that computer.
     #[serde(default)]
     pub destination: String,
 }
@@ -328,43 +336,9 @@ pub struct Data {
     pub settings: Settings,
     #[serde(default)]
     pub hosts: Vec<Host>,
-    /// The machine the daemon runs on. None is where Oak was first set up.
+    /// The host the daemon keeping this state runs on. None on a computer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub here: Option<Here>,
-    /// What the user calls this daemon, which tells it from another on the
-    /// same host. Unset until they name it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
-    /// The daemon moved away and took this state with it: what stayed
-    /// behind is never saved again. Not kept on disk.
-    #[serde(skip)]
-    pub retired: bool,
-}
-
-/// What the state file becomes once the daemon moves to another machine and
-/// takes the state with it. Its presence without `state.json` beside it
-/// says the daemon moved away from here.
-pub const MOVED_STATE: &str = "state.moved.json";
-
-/// The daemon whose state this directory held moved to another machine.
-pub fn moved_away(dir: &Path) -> bool {
-    !dir.join("state.json").exists() && dir.join(MOVED_STATE).exists()
-}
-
-/// Where a daemon's name is kept beside its state, one line of text, for
-/// whoever lists the daemons on a machine without reading their states.
-pub const NAME_FILE: &str = "daemon.name";
-
-/// How long a daemon's name may be.
-const NAME_MAX: usize = 40;
-
-/// A daemon's name as it is kept: one line, without control characters.
-/// None when nothing is left of it.
-pub fn daemon_name(text: &str) -> Option<String> {
-    let plain: String = text.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
-    let name: String = plain.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(NAME_MAX).collect();
-    let name = name.trim().to_string();
-    (!name.is_empty()).then_some(name)
 }
 
 pub struct Store {
@@ -383,31 +357,38 @@ impl Store {
             .unwrap_or_default();
         let mut store = Store { dir, data };
         store.seed();
-        store.note_name();
         store
     }
 
-    /// Keep the name file in step with the state.
-    fn note_name(&self) {
-        let path = self.dir.join(NAME_FILE);
-        let kept = std::fs::read_to_string(&path).ok();
-        match &self.data.name {
-            Some(name) if kept.as_deref().map(str::trim) != Some(name.as_str()) => {
-                let _ = std::fs::write(&path, format!("{name}\n"));
-            }
-            None if kept.is_some() => {
-                let _ = std::fs::remove_file(&path);
-            }
-            _ => {}
+    /// An id for something on this machine, made from `base`. A host's
+    /// daemon puts the host's id in front (`Here`), as the computer that set
+    /// it up named what it kept for that host ("server-claude").
+    pub fn own_id(&self, base: &str) -> String {
+        match &self.data.here {
+            Some(here) => format!("{}-{base}", here.id),
+            None => base.to_string(),
         }
+    }
+
+    /// The harnesses found on this machine, as clients it could have.
+    pub fn found_clients(&self) -> Vec<Client> {
+        let mut clients = discover_clients();
+        for client in &mut clients {
+            client.id = self.own_id(&client.id);
+        }
+        clients
     }
 
     /// Make sure the built-in home project and at least one client exist.
     fn seed(&mut self) {
         let mut changed = false;
         if !self.data.projects.iter().any(|p| p.home && p.host_id.is_none()) {
-            // "home" may be the Home of the machine a daemon moved from.
-            let id = if self.project("home").is_some() { format!("home-{}", crate::util::new_id()) } else { "home".into() };
+            // On a host it is the Home that host had while a computer kept its sessions.
+            let wanted = match &self.data.here {
+                Some(here) => format!("home-{}", here.id),
+                None => "home".to_string(),
+            };
+            let id = if self.project(&wanted).is_some() { format!("home-{}", crate::util::new_id()) } else { wanted };
             self.data.projects.insert(
                 0,
                 Project {
@@ -423,7 +404,7 @@ impl Store {
             changed = true;
         }
         if self.data.clients.is_empty() {
-            self.data.clients = discover_clients();
+            self.data.clients = self.found_clients();
             changed = true;
         }
         // This machine's default is one of its own clients.
@@ -440,7 +421,8 @@ impl Store {
         changed |= self.adopt_orphans();
         changed |= self.mark_discovery();
         changed |= self.find_first_prompts();
-        let hosts: Vec<Host> = self.data.hosts.clone();
+        // A host that keeps its own sessions keeps its Home too.
+        let hosts: Vec<Host> = self.data.hosts.iter().filter(|h| !h.daemon).cloned().collect();
         for host in &hosts {
             changed |= self.home_on(host);
         }
@@ -520,16 +502,10 @@ impl Store {
     }
 
     pub fn save(&self) -> anyhow::Result<()> {
-        // What stays behind when the daemon moves saves nothing: the state
-        // went with the daemon.
-        if self.data.retired || moved_away(&self.dir) {
-            return Ok(());
-        }
         let path = self.dir.join("state.json");
         let tmp = self.dir.join("state.json.tmp");
         std::fs::write(&tmp, serde_json::to_vec_pretty(&self.data)?)?;
         std::fs::rename(&tmp, &path)?;
-        self.note_name();
         Ok(())
     }
 
@@ -949,7 +925,7 @@ mod tests {
 
     #[test]
     fn a_host_offers_its_own_clients() {
-        let host = Host { id: "server".into(), name: "server".into(), destination: "me@server".into(), home: "/home/me".into(), uid: Some(1000), created_at: 1, default_client_id: None };
+        let host = Host { id: "server".into(), name: "server".into(), destination: "me@server".into(), home: "/home/me".into(), uid: Some(1000), created_at: 1, default_client_id: None, daemon: false };
         let configs = vec!["/home/me/.claude-work".to_string(), "/home/me/.notclaude".to_string()];
         let clients = clients_from(Some(&host), true, &configs, true);
         let seen: Vec<(&str, &str, Option<&str>)> = clients.iter().map(|c| (c.id.as_str(), c.name.as_str(), c.host_id.as_deref())).collect();
@@ -969,6 +945,34 @@ mod tests {
     }
 
     #[test]
+    fn a_hosts_daemon_names_what_it_makes_for_its_host() {
+        let dir = std::env::temp_dir().join(format!("oak-here-{}", crate::util::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // All its state says when it first starts: which host it is on, and a host it runs sessions on itself.
+        let told = json!({
+            "here": { "id": "server", "name": "server", "destination": "me@server" },
+            "hosts": [
+                { "id": "pi", "name": "pi", "destination": "pi@pi", "home": "/home/pi", "created_at": 1 },
+                { "id": "nas", "name": "nas", "destination": "me@nas", "home": "/home/nas", "created_at": 1, "daemon": true },
+            ],
+        });
+        std::fs::write(dir.join("state.json"), told.to_string()).unwrap();
+        let store = Store::load(dir.clone());
+        // Its Home and the harnesses it finds go by the ids the host's things have on the computer that set it up.
+        assert!(store.project("home-server").is_some_and(|p| p.home && p.host_id.is_none()));
+        assert!(store.project("home").is_none());
+        assert!(store.data.clients.iter().all(|c| c.id.starts_with("server-") && c.host_id.is_none()));
+        assert_eq!(store.own_id("claude"), "server-claude");
+        // A host run from here has its Home here; one that keeps its own sessions keeps that too.
+        assert!(store.project("home-pi").is_some_and(|p| p.host_id.as_deref() == Some("pi")));
+        assert!(store.project("home-nas").is_none());
+        // A computer's own daemon names things plainly.
+        let own = Store { dir: PathBuf::from("/nowhere"), data: Data::default() };
+        assert_eq!(own.own_id("claude"), "claude");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn every_host_has_a_home_after_this_machines() {
         let data: Data = serde_json::from_value(json!({
             "projects": [
@@ -978,7 +982,7 @@ mod tests {
         }))
         .unwrap();
         let mut store = Store { dir: PathBuf::from("/nowhere"), data };
-        let host = Host { id: "server".into(), name: "server".into(), destination: "server".into(), home: "/home/jb".into(), uid: None, created_at: 1, default_client_id: None };
+        let host = Host { id: "server".into(), name: "server".into(), destination: "server".into(), home: "/home/jb".into(), uid: None, created_at: 1, default_client_id: None, daemon: false };
         assert!(store.home_on(&host));
         assert!(!store.home_on(&host));
         let order: Vec<(&str, &str, Option<&str>)> =

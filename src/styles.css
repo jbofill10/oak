@@ -546,7 +546,7 @@ textarea.input {
   flex: none;
 }
 
-/* How the app stands with a daemon on a host: moving, or out of reach. */
+/* How the app stands with the hosts' daemons: one being set up or updated, or too old to use. */
 .daemon-line {
   flex: none;
   margin: 0 8px 6px;
@@ -568,45 +568,20 @@ textarea.input {
   margin-top: 4px;
 }
 
-.daemon-update {
+/* Where a host's sessions are kept, in the host's row, with what can be done about it. */
+.client-detail.host-daemon {
   display: flex;
   flex-direction: column;
   align-items: flex-start;
-  gap: 6px;
-}
-
-/* A daemon found on a host, in the host's row, with its Join button. */
-.daemon-found {
-  display: flex;
-  align-items: center;
-  gap: 8px;
+  gap: 5px;
   margin-top: 5px;
+  white-space: normal;
   overflow: visible;
 }
 
-.daemon-found .btn {
+.host-daemon .btn {
   padding: 1px 9px;
   font-size: 11.5px;
-}
-
-.daemon-checks {
-  margin: 0;
-  padding-left: 18px;
-  font-size: 12.5px;
-  line-height: 1.5;
-  color: var(--text-2);
-}
-
-.daemon-checks li + li {
-  margin-top: 4px;
-}
-
-.daemon-blocker {
-  color: var(--red);
-}
-
-.daemon-warning {
-  color: var(--attn);
 }
 
 .brand {

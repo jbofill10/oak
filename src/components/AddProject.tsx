@@ -4,7 +4,7 @@ import { api } from '../api';
 import { useStore } from '../store';
 import type { Listing } from '../types';
 import { pickProject, projectAdded } from './Sidebar';
-import { capital, hostName, localName } from '../lib/hosts';
+import { HERE, capital } from '../lib/hosts';
 import { Cap, EnterMark, Modal } from './ui';
 
 /** The parts of a path to click back up to, with the home directory as `~`. */
@@ -33,7 +33,6 @@ function crumbs(path: string, home: string): { label: string; path: string }[] {
  */
 export function AddProject({ hostId }: { hostId?: string | null }) {
   const app = useStore((s) => s.app);
-  const daemon = useStore((s) => s.daemon);
   const fail = useStore((s) => s.fail);
   const close = () => useStore.getState().setDialog(null);
   const hosts = app?.hosts ?? [];
@@ -131,19 +130,19 @@ export function AddProject({ hostId }: { hostId?: string | null }) {
 
   const here = listing?.path ?? '';
   const name = here === '/' ? '/' : (here.split('/').filter(Boolean).pop() ?? '');
-  const where = host ? hostName(daemon, host) : localName(daemon);
+  const where = host ? host.name : HERE;
   // The system's own picker shows this computer's folders.
-  const onThisComputer = host ? daemon?.self_id === host.id : !daemon?.host;
+  const onThisComputer = !host;
   return (
-    <Modal title={host || daemon?.host ? `Add a project on ${where}` : 'Add a project'} onClose={close} width={560}>
+    <Modal title={host ? `Add a project on ${where}` : 'Add a project'} onClose={close} width={560}>
       {choose && (
         <div className="choices picker-machines">
           <button type="button" className={`choice ${machine === null ? 'on' : ''}`} onClick={() => switchTo(null)}>
-            {capital(localName(daemon))}
+            {capital(HERE)}
           </button>
           {hosts.map((h) => (
             <button type="button" key={h.id} className={`choice ${machine === h.id ? 'on' : ''}`} onClick={() => switchTo(h.id)}>
-              {capital(hostName(daemon, h))}
+              {h.name}
             </button>
           ))}
         </div>

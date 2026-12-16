@@ -547,11 +547,10 @@ function MachineGroup({ machine, sessions }: { machine: Machine; sessions: Sessi
   const collapsed = useStore((s) => !!s.collapsed[key]);
   const toggle = useStore((s) => s.toggleProject);
   const setDialog = useStore((s) => s.setDialog);
-  const daemon = useStore((s) => s.daemon);
   // Every host has a Home, so a host that does not answer shows on it.
   const offline = !!machine.host && machine.projects.some((p) => !p.reachable);
   const where = machine.here ? 'this computer' : machine.name;
-  const reach = machine.host ?? (daemon?.host ? { destination: daemon.host.destination, home: daemon.host.home } : undefined);
+  const reach = machine.host;
   const addProject = (e: React.MouseEvent) => {
     e.stopPropagation();
     setDialog({ type: 'add-project', hostId: machine.host?.id ?? null });
@@ -571,13 +570,15 @@ function MachineGroup({ machine, sessions }: { machine: Machine; sessions: Sessi
         <ChevronRight size={12} className={`chev ${collapsed ? '' : 'rot'}`} />
         {machine.here ? <Monitor size={12} className="project-icon" /> : <Server size={12} className="project-icon" />}
         <span className="machine-name">{machine.name}</span>
-        {machine.daemon && daemon?.host && (
-          <span className="badge" title="Oak's daemon lives here: sessions keep running while this window is closed">
-            daemon
-          </span>
-        )}
         {offline && (
-          <span className="badge badge-red" title={`Oak's daemon cannot reach ${machine.host?.destination} right now`}>
+          <span
+            className="badge badge-red"
+            title={
+              machine.daemon
+                ? `Oak cannot reach ${machine.host?.destination} right now. Its sessions carry on there, and show again once it answers.`
+                : `Oak cannot reach ${machine.host?.destination} right now`
+            }
+          >
             offline
           </span>
         )}
@@ -607,14 +608,10 @@ export function machineKey(id: string): string {
   return `machine:${id}`;
 }
 
-/**
- * Pick a directory on this computer and add it as a project. While the
- * daemon lives on a host, this computer is one of its hosts.
- */
+/** Pick a directory on this computer and add it as a project. */
 export async function pickProject() {
   const dir = await openDialog({ directory: true, multiple: false, title: 'Add a project' });
-  const daemon = useStore.getState().daemon;
-  if (typeof dir === 'string') await projectAdded(await api.addProject(dir, daemon?.host ? (daemon.self_id ?? undefined) : undefined));
+  if (typeof dir === 'string') await projectAdded(await api.addProject(dir));
 }
 
 /** Show a project that was just added, open. */
@@ -626,45 +623,45 @@ export function projectAdded(project: Project) {
 const GIT_EVERY_MS = 20_000;
 
 /**
- * How the app stands with its daemon, when that is worth a line: while it
- * moves, and while the daemon on a host is out of reach or too old to use.
+ * How the app stands with the hosts' daemons, when that is worth a line:
+ * while a host is given its own daemon or its daemon is updated, and while
+ * one is too old for this app to use.
  */
 function DaemonLine() {
   const daemon = useStore((s) => s.daemon);
+  const hosts = useStore((s) => s.app?.hosts);
   const fail = useStore((s) => s.fail);
   const [updating, setUpdating] = useState(false);
   if (!daemon) return null;
-  if (daemon.moving) return <div className="daemon-line">{daemon.moving}…</div>;
-  if (!daemon.host || daemon.connected) return null;
-  const name = daemon.host.name;
+  const named = (id: string) => hosts?.find((h) => h.id === id)?.name ?? id;
+  if (daemon.busy) {
+    return (
+      <div className="daemon-line" role="status">
+        {named(daemon.busy.host)}: {daemon.busy.step}…
+      </div>
+    );
+  }
+  const old = Object.keys(daemon.hosts).find((id) => daemon.hosts[id].outdated && hosts?.some((h) => h.id === id));
+  if (!old) return null;
   const update = () => {
     setUpdating(true);
     api
-      .daemonUpdate()
+      .daemonUpdate(old)
       .catch(fail)
       .finally(() => setUpdating(false));
   };
   return (
     <div className="daemon-line daemon-line-off" role="status">
-      {daemon.outdated ? (
-        <>
-          The daemon on {name} runs another version of Oak.{' '}
-          <button type="button" className="btn" onClick={update} disabled={updating || !daemon.installable}>
-            {updating ? 'Updating…' : 'Update it'}
-          </button>
-        </>
-      ) : daemon.error ? (
-        `Reconnecting to the daemon on ${name}: ${daemon.error}`
-      ) : (
-        `Connecting to the daemon on ${name}…`
-      )}
+      The daemon on {named(old)} runs another version of Oak.{' '}
+      <button type="button" className="btn" onClick={update} disabled={updating || !daemon.installable}>
+        {updating ? 'Updating…' : 'Update it'}
+      </button>
     </div>
   );
 }
 
 export function Sidebar() {
   const app = useStore((s) => s.app);
-  const daemon = useStore((s) => s.daemon);
   const setDialog = useStore((s) => s.setDialog);
   const focused = useStore((s) => s.pane === 'sidebar');
   const loadGit = useStore((s) => s.loadGit);
@@ -712,7 +709,7 @@ export function Sidebar() {
       <div className="projects" tabIndex={-1} data-hints="sessions">
         {/* With a host, the sidebar is by machine: this one, then each host, each with its Home and projects. */}
         {app?.hosts.length
-          ? machines(app, daemon).map((m) => <MachineGroup key={m.id} machine={m} sessions={sessions} />)
+          ? machines(app).map((m) => <MachineGroup key={m.id} machine={m} sessions={sessions} />)
           : projects.map((p) => <ProjectGroup key={p.id} project={p} sessions={listed(sessions, p)} all={sessions} />)}
       </div>
     </nav>

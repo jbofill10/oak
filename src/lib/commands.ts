@@ -14,7 +14,6 @@ const SETTINGS = [
   ['sessions', 'Sessions'],
   ['clients', 'Clients'],
   ['hosts', 'Hosts'],
-  ['daemon', 'Daemon'],
 ] as const;
 
 /** Every command there is right now. The keys come first, those of the place the keyboard is in ahead of the rest. */

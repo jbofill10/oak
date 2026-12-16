@@ -6,8 +6,11 @@ mod daemon;
 mod desktop;
 #[cfg(feature = "desktop")]
 mod devtools;
+#[cfg(feature = "desktop")]
+mod fleet;
 mod forge;
 mod git;
+mod handover;
 mod harness;
 mod hub;
 mod joining;
@@ -100,7 +103,7 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .manage(devtools::Pending::default())
         .setup(|app| {
-            // The daemon: this app's own hub, or a connection to it on a host.
+            // This computer's daemon, which is this app's own hub, and the links to the hosts' daemons.
             let backend = desktop::Backend::start(app.handle().clone());
             app.manage(backend.clone());
             devtools::start(app.handle());
@@ -130,12 +133,8 @@ pub fn run() {
             desktop::call_bytes,
             desktop::open_file,
             desktop::daemon_status,
-            desktop::daemon_check,
-            desktop::daemon_move,
+            desktop::daemon_adopt,
             desktop::daemon_update,
-            desktop::daemon_found,
-            desktop::daemon_join_check,
-            desktop::daemon_join,
             devtools::dev_result,
         ])
         .build(tauri::generate_context!())

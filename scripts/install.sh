@@ -15,8 +15,8 @@ cd "$(dirname "$0")/.."
 
 die() { echo "install: $*" >&2; exit 1; }
 
-# install_daemon <binary>: oak-daemon, which the app installs on a host it
-# moves its daemon to. Replaced in one step, like the app.
+# install_daemon <binary>: oak-daemon, which the app installs on each host as
+# that host's own daemon. Replaced in one step, like the app.
 install_daemon() {
   local bin="$HOME/.local/bin"
   mkdir -p "$bin"

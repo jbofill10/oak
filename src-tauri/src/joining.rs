@@ -1,11 +1,12 @@
-//! A computer joining a daemon that already lives on a host.
+//! One daemon taking in what another kept.
 //!
-//! Until it joins, the computer has a daemon of its own, with its own
-//! projects, sessions, conversations, artifacts and brains. Joining brings
-//! them along. The app there rewrites its state for the daemon's machine as
-//! a move does (`moving::rewrite`), copies it with its files into a
-//! directory of the daemon's (`STAGING`), and asks the daemon to take them
-//! in (`Hub::absorb`). Here is how two states become one.
+//! A host's daemon takes in what a computer kept for the host until the
+//! host got a daemon of its own (`handover.rs`). The computer cuts the
+//! host's part out of its state as that daemon keeps it (`Data::part_on`),
+//! copies it with its files into a directory of the daemon's (`STAGING`),
+//! and asks the daemon to take them in (`Hub::absorb`). Here is how two
+//! states become one. A second computer that kept sessions for the same
+//! host hands them over the same way, so this has to fold what both have.
 //!
 //! The two name the same things differently, so they are matched by what
 //! they are: a host by its home directory and its id or address, a client
@@ -20,8 +21,9 @@ use std::path::Path;
 use crate::store::{Client, Data, Host, Project};
 use crate::util::new_id;
 
-/// Where a joining computer puts its state and files, in the daemon's data
-/// directory: one directory per join, named by a token the computer made up.
+/// Where a computer puts the state and files it hands to a daemon, in the
+/// daemon's data directory: one directory per hand-over, named by a token
+/// the computer made up.
 pub const STAGING: &str = ".joining";
 
 /// What taking a state in did, by the ids things went by in that state.
@@ -61,9 +63,8 @@ impl Data {
             || self.projects.iter().any(|p| p.id == format!("home-{id}"))
     }
 
-    /// Take in the state of a computer that joins this daemon. `other` is
-    /// that state as this daemon's machine would keep it: what is on this
-    /// machine has no host, and the computer that joins is one of its hosts.
+    /// Take in a state another daemon kept. `other` is that state as this
+    /// daemon's machine would keep it: what is on this machine has no host.
     /// The settings and each machine's default client stay as they are here.
     pub fn absorb(&mut self, other: Data) -> Absorbed {
         let mut done = Absorbed::default();
@@ -78,7 +79,7 @@ impl Data {
             let id = match same {
                 Some(at) => {
                     let known = &mut self.hosts[at];
-                    // The computer that joins says how it can be reached, if this daemon did not know.
+                    // The other state says how the host can be reached, if this daemon did not know.
                     if known.destination.is_empty() {
                         known.destination = host.destination.clone();
                     }
@@ -212,7 +213,7 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    /// The daemon on `server`, which a desktop moved there.
+    /// A daemon on `server` that also keeps the sessions of a desktop it reaches over ssh.
     fn daemon() -> Data {
         serde_json::from_value(json!({
             "here": { "id": "server", "name": "server", "destination": "server" },
@@ -235,7 +236,7 @@ mod tests {
         .unwrap()
     }
 
-    /// A laptop's state as `moving::rewrite` leaves it for the daemon on `server`.
+    /// What a laptop kept, as the daemon on `server` would keep it: the laptop is one of its hosts.
     fn joining() -> Data {
         serde_json::from_value(json!({
             "here": { "id": "server", "name": "server", "destination": "server" },

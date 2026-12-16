@@ -5,13 +5,10 @@ import type {
   ScratchFile,
   BrainView,
   Client,
-  DaemonCheck,
   DaemonStatus,
   DiffResult,
-  FoundDaemon,
   HarnessInfo,
   Host,
-  JoinCheck,
   Listing,
   Project,
   QueueAction,
@@ -49,8 +46,8 @@ export interface Loaded {
 }
 
 /**
- * Run a command on Oak's daemon, wherever it lives: this app itself, or a
- * daemon on a host that the app reaches over ssh.
+ * Run a command on the daemon that keeps what it is about: this app itself, or
+ * the daemon of a host, which the app reaches over ssh.
  */
 function call<T>(cmd: string, args: Record<string, unknown> = {}): Promise<T> {
   return invoke<T>('call', { cmd, args });
@@ -157,42 +154,13 @@ export const api = {
   /** The folders in a directory on this machine, or on the host `hostId` names. No path is the home directory. */
   listDir: (hostId: string | null, path?: string) => call<Listing>('list_dir', { hostId, path: path ?? null }),
 
-  /** Where the daemon lives and whether the app is connected to it. Asked of this app, not the daemon. */
+  /** How the app stands with the daemon of each host. Asked of this app, not of a daemon. */
   daemonStatus: () => invoke<DaemonStatus>('daemon_status'),
   /**
-   * What moving the daemon to a host (null: this computer) would meet. `name` and
-   * `destination` are what the machine it leaves goes by, and how the target reaches it;
-   * `daemonName` is what the daemon is to be called from then on.
+   * Give a host its own daemon and hand it the host's sessions, so that they carry on while this
+   * computer is off.
    */
-  daemonCheck: (target: string | null, name?: string, destination?: string, daemonName?: string) =>
-    invoke<DaemonCheck>('daemon_check', {
-      target,
-      name: name ?? null,
-      destination: destination ?? null,
-      daemonName: daemonName ?? null,
-    }),
-  daemonMove: (target: string | null, name: string, destination: string, daemonName?: string) =>
-    invoke<void>('daemon_move', { target, name, destination, daemonName: daemonName ?? null }),
-  /** The daemons living on a host: one of the hosts, or the host this app's daemon lives on. */
-  daemonFound: (host: string) => invoke<FoundDaemon[]>('daemon_found', { host }),
-  /**
-   * What joining the daemon in `dir` on a host would meet and bring along. `daemonName` names a
-   * daemon that has no name; `name` and `destination` are what this computer goes by to it, and
-   * how its machine reaches this computer.
-   */
-  daemonJoinCheck: (host: string, dir: string, daemonName?: string, name?: string, destination?: string) =>
-    invoke<JoinCheck>('daemon_join_check', {
-      host,
-      dir,
-      daemonName: daemonName ?? null,
-      name: name ?? null,
-      destination: destination ?? null,
-    }),
-  /** Make this app a client of that daemon. What its own daemon holds is taken in by it. */
-  daemonJoin: (host: string, dir: string, daemonName: string | undefined, name: string, destination: string) =>
-    invoke<void>('daemon_join', { host, dir, daemonName: daemonName ?? null, name, destination }),
-  /** Call the daemon by a name. */
-  nameDaemon: (name: string) => call<void>('name_daemon', { name }),
-  /** Install this app's daemon on the host the daemon lives on, and restart it there. */
-  daemonUpdate: () => invoke<void>('daemon_update'),
+  daemonAdopt: (host: string) => invoke<void>('daemon_adopt', { host }),
+  /** Install this app's daemon on a host that has one, and restart it there. */
+  daemonUpdate: (host: string) => invoke<void>('daemon_update', { host }),
 };
