@@ -226,10 +226,10 @@ function HostForm({ host, onDone }: { host: Partial<Host>; onDone: () => void })
 }
 
 /**
- * Where a host's sessions are kept, in its row. A host gets a daemon of its
- * own, which Oak installs there: its sessions then carry on while this
- * computer is off. Until it has one, or where it cannot run one, they run
- * from this computer.
+ * Where a host's sessions are kept, in its row. Every host gets a daemon of
+ * its own, which Oak installs there by itself: its sessions then carry on
+ * while this computer is off. Until it has one, or where it cannot run one,
+ * they run from this computer.
  */
 function HostDaemonLine({ host }: { host: Host }) {
   const daemon = useStore((s) => s.daemon);

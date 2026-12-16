@@ -6,8 +6,8 @@
 //! (`keeper.rs`), and the hub of the next app attaches to them again.
 //!
 //! A host that sessions run on gets a daemon of its own (`daemon.rs`), which
-//! this app installs and starts there, and hands the host's sessions to,
-//! the running ones as they are (`handover.rs`). From then on
+//! this app installs and starts there by itself, and hands the host's
+//! sessions to, the running ones as they are (`handover.rs`). From then on
 //! they are that daemon's: it goes on looking after them while this
 //! computer sleeps or Oak is closed, and the app is one of its clients
 //! (`link.rs`), showing what it keeps beside this computer's own
@@ -51,21 +51,12 @@ const TRY_AGAIN: Duration = Duration::from_secs(2 * 60);
 /// processor, which a new build of Oak may come to cover.
 const TRY_UNFIT_AGAIN: Duration = Duration::from_secs(60 * 60);
 
-/// Whether the app gives hosts their daemons by itself when nothing says
-/// otherwise. While it does not, a host gets one from its row under
-/// Settings > Hosts.
-const ADOPT_BY_DEFAULT: bool = false;
-
 /// Whether this app gives hosts their daemons by itself: when a host is
-/// added, and at once for one that has none. `OAK_ADOPT_HOSTS=0` leaves it
-/// to the button under Settings > Hosts, for an instance that must leave its
-/// hosts as they are; `1` asks for it.
+/// added, and soon after the app starts for one that has none.
+/// `OAK_ADOPT_HOSTS=0` leaves it to the button under Settings > Hosts, for
+/// an instance that must leave its hosts as they are.
 fn adopts_by_itself() -> bool {
-    match std::env::var("OAK_ADOPT_HOSTS").ok().as_deref() {
-        Some("0") => false,
-        Some("1") => true,
-        _ => ADOPT_BY_DEFAULT,
-    }
+    std::env::var("OAK_ADOPT_HOSTS").ok().as_deref() != Some("0")
 }
 
 /// How a hand-over that did not finish left things.
