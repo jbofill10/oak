@@ -16,6 +16,15 @@
 //! `joining.rs`), and only then does this computer let go of it
 //! (`Data::cede`). Ids stay as they were, so a hand-over tried twice adds
 //! nothing, and worktrees stay where they are: they were on the host already.
+//!
+//! No session stops for it. A harness runs under a keeper on the host
+//! (`keeper.rs`), whoever is attached to it, so this computer only lets go
+//! of its attachment (`Hub::let_go`), noting how far it had read, and that
+//! note goes along: the host's daemon attaches where this computer left
+//! off, as an Oak that was restarted would, and carries the turn on. While
+//! the hand-over is under way the host is marked (`Host::ceding`) and this
+//! computer attaches to none of its harnesses, also after a restart, so that
+//! two daemons never answer the same one.
 
 use crate::store::{Client, Data, Here, Project, Session};
 
@@ -65,6 +74,7 @@ impl Data {
         self.clients.retain(|c| !there(&c.host_id));
         let host = &mut self.hosts[at];
         host.daemon = true;
+        host.ceding = false;
         // Its default is one of its clients, which its daemon keeps now.
         host.default_client_id = None;
         true

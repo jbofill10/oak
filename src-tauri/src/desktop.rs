@@ -6,11 +6,12 @@
 //! (`keeper.rs`), and the hub of the next app attaches to them again.
 //!
 //! A host that sessions run on gets a daemon of its own (`daemon.rs`), which
-//! this app installs and starts there, and hands the host's sessions to
-//! (`handover.rs`). From then on they are that daemon's: it goes on looking
-//! after them while this computer sleeps or Oak is closed, and the app is
-//! one of its clients (`link.rs`), showing what it keeps beside this
-//! computer's own (`fleet.rs`). Another computer that adds the same host
+//! this app installs and starts there, and hands the host's sessions to,
+//! the running ones as they are (`handover.rs`). From then on
+//! they are that daemon's: it goes on looking after them while this
+//! computer sleeps or Oak is closed, and the app is one of its clients
+//! (`link.rs`), showing what it keeps beside this computer's own
+//! (`fleet.rs`). Another computer that adds the same host
 //! finds the daemon there and shows the same sessions. A host that cannot
 //! run the daemon (another system or processor than Oak's daemon build)
 //! stays as hosts were: its sessions run from this computer over ssh.
@@ -35,16 +36,20 @@ use crate::remote::{self, Machine, Remote};
 use crate::store::{Host, Store};
 use crate::util::{home_dir, new_id};
 
-/// How long after the app starts it first gives hosts their daemons: the
-/// harnesses that outlived the last Oak are being attached to until then.
-const SETTLE: Duration = Duration::from_secs(8);
+/// How long after the app starts it first gives hosts their daemons, once
+/// the window is up.
+const SETTLE: Duration = Duration::from_secs(5);
 
 /// How often the app looks for hosts that have no daemon yet.
 const LOOK_EVERY: Duration = Duration::from_secs(60);
 
-/// How long a host is left alone after a try to give it its daemon failed
-/// for another reason than its sessions being at work.
-const TRY_AGAIN: Duration = Duration::from_secs(10 * 60);
+/// How long a host is left alone after a try to give it its daemon failed:
+/// it was most likely out of reach.
+const TRY_AGAIN: Duration = Duration::from_secs(2 * 60);
+
+/// How long, when the host cannot run Oak's daemon at all: another system or
+/// processor, which a new build of Oak may come to cover.
+const TRY_UNFIT_AGAIN: Duration = Duration::from_secs(60 * 60);
 
 /// Whether the app gives hosts their daemons by itself when nothing says
 /// otherwise. While it does not, a host gets one from its row under
@@ -52,15 +57,25 @@ const TRY_AGAIN: Duration = Duration::from_secs(10 * 60);
 const ADOPT_BY_DEFAULT: bool = false;
 
 /// Whether this app gives hosts their daemons by itself: when a host is
-/// added, and for one that has none as soon as none of its sessions works.
-/// `OAK_ADOPT_HOSTS=0` leaves it to the button under Settings > Hosts, for
-/// an instance that must leave its hosts as they are; `1` asks for it.
+/// added, and at once for one that has none. `OAK_ADOPT_HOSTS=0` leaves it
+/// to the button under Settings > Hosts, for an instance that must leave its
+/// hosts as they are; `1` asks for it.
 fn adopts_by_itself() -> bool {
     match std::env::var("OAK_ADOPT_HOSTS").ok().as_deref() {
         Some("0") => false,
         Some("1") => true,
         _ => ADOPT_BY_DEFAULT,
     }
+}
+
+/// How a hand-over that did not finish left things.
+enum Undone {
+    /// Nothing reached the host's daemon that it acted on to the end: this
+    /// computer runs the host's sessions again.
+    Back(anyhow::Error),
+    /// The host's daemon may have taken the sessions in: they stay held
+    /// here, and the hand-over is finished once the daemon can be asked.
+    Open(anyhow::Error),
 }
 
 /// This computer's daemon.
@@ -255,6 +270,8 @@ pub struct DaemonStatus {
     failed: BTreeMap<String, String>,
     /// The processor of the daemon this app can install on hosts, if it has one.
     installable: Option<String>,
+    /// The app gives hosts their daemons by itself.
+    automatic: bool,
     busy: Option<Step>,
 }
 
@@ -288,19 +305,17 @@ impl Backend {
 
     /// Connect to the daemon of every host that has one, without waiting
     /// for the window to ask, and from then on give each host that has none
-    /// its own (`adopts_by_itself`) as soon as none of its sessions works.
+    /// its own (`adopts_by_itself`). A hand-over that an app stopped in the
+    /// middle of is finished whatever that says.
     async fn tend(self: Arc<Self>) {
         let _ = self.state().await;
-        if !adopts_by_itself() {
-            return;
-        }
         tokio::time::sleep(SETTLE).await;
         loop {
             let hosts = match self.own_json("get_state", json!({})).await {
                 Ok(state) => serde_json::from_value::<Vec<Host>>(state["hosts"].clone()).unwrap_or_default(),
                 Err(_) => Vec::new(),
             };
-            for host in hosts.iter().filter(|h| !h.daemon) {
+            for host in hosts.iter().filter(|h| !h.daemon && (h.ceding || adopts_by_itself())) {
                 let wait = self.failed.lock().unwrap().get(&host.id).is_some_and(|f| Instant::now() < f.again);
                 if !wait {
                     let _ = self.adopt(&host.id).await;
@@ -620,7 +635,9 @@ impl Backend {
         Arc::new(move |event: &str, payload: Value| {
             let Some(backend) = backend.upgrade() else { return };
             match event {
-                "oak:state" => backend.read_again(&host),
+                // Also before the window starts over on what it knows: what it then
+                // reads has to be what the daemon says now, not what it said last.
+                "oak:state" | "oak:resync" => backend.read_again(&host, event == "oak:resync"),
                 // The link went up or down.
                 "oak:daemon" => backend.link_changed(&host),
                 // A host has no window to bring to the front.
@@ -631,22 +648,25 @@ impl Backend {
     }
 
     /// Read a host's daemon's state again, then have the window read this
-    /// app's. Several changes in a row are read once.
-    fn read_again(self: &Arc<Self>, host: &str) {
+    /// app's, or start over when `resync` says it missed what happened.
+    /// Several changes in a row are read once.
+    fn read_again(self: &Arc<Self>, host: &str, resync: bool) {
         let Some(satellite) = self.satellite(host) else { return };
-        if satellite.changed.swap(true, Ordering::SeqCst) {
+        if !resync && satellite.changed.swap(true, Ordering::SeqCst) {
             return;
         }
         let backend = self.clone();
         crate::util::spawn(async move {
             {
                 let _reading = satellite.reading.lock().await;
-                satellite.changed.store(false, Ordering::SeqCst);
+                if !resync {
+                    satellite.changed.store(false, Ordering::SeqCst);
+                }
                 if let Ok(state) = satellite.link.call_json("get_state", json!({})).await {
                     backend.keep(&satellite, state);
                 }
             }
-            let _ = backend.app.emit("oak:state", Value::Null);
+            let _ = backend.app.emit(if resync { "oak:resync" } else { "oak:state" }, Value::Null);
         });
     }
 
@@ -710,34 +730,44 @@ impl Backend {
             hosts,
             failed: self.failed.lock().unwrap().iter().map(|(host, failed)| (host.clone(), failed.why.clone())).collect(),
             installable: build.map(|(arch, _)| arch.to_string()),
+            automatic: adopts_by_itself(),
             busy: self.step.lock().unwrap().clone(),
         }
     }
 
     // ----------------------------------------------------------- handing over
 
-    /// Give a host its own daemon and hand it the host's sessions
-    /// (`handover.rs`). Does nothing for a host that has one.
+    /// Give a host its own daemon and hand it the host's sessions, the ones
+    /// at work as they are (`handover.rs`). Does nothing for a host that has
+    /// one.
     pub async fn adopt(self: &Arc<Self>, host: &str) -> Result<()> {
         let _busy = self.busy.lock().await;
-        let result = self.set_up(host).await;
+        let mut unfit = false;
+        let result = self.set_up(host, &mut unfit).await;
         self.clear_step();
         match &result {
             Ok(()) => {
                 self.failed.lock().unwrap().remove(host);
             }
             Err(e) => {
-                let why = format!("{e:#}");
-                // Sessions at work are done sooner than a host learns to run the daemon.
-                let again = Instant::now() + if why.contains("done working") { LOOK_EVERY } else { TRY_AGAIN };
-                self.failed.lock().unwrap().insert(host.to_string(), Failed { why, again });
+                let again = Instant::now() + if unfit { TRY_UNFIT_AGAIN } else { TRY_AGAIN };
+                self.failed.lock().unwrap().insert(host.to_string(), Failed { why: format!("{e:#}"), again });
             }
         }
         self.changed();
         result
     }
 
-    async fn set_up(self: &Arc<Self>, host_id: &str) -> Result<()> {
+    /// A hand-over that was begun and cannot go on is given up, never left:
+    /// this computer runs the host's sessions again.
+    async fn give_back(&self, host: &Host) {
+        if host.ceding {
+            let _ = self.own_json("host_release", json!({ "host": host.id })).await;
+        }
+    }
+
+    /// `unfit` is set when the host cannot run the daemon this app has.
+    async fn set_up(self: &Arc<Self>, host_id: &str, unfit: &mut bool) -> Result<()> {
         let state = self.own_json("get_state", json!({})).await?;
         let hosts: Vec<Host> = serde_json::from_value(state["hosts"].clone()).context("the hosts cannot be read")?;
         let host = hosts.into_iter().find(|h| h.id == host_id).ok_or_else(|| anyhow!("{host_id} is not one of the hosts"))?;
@@ -746,21 +776,39 @@ impl Backend {
         }
         let name = host.name.clone();
         if host.home.is_empty() {
+            self.give_back(&host).await;
             bail!("Oak does not know the home directory on {name}: check the host again under Hosts");
         }
         let remote = Arc::new(Remote::new(&host.id, &host.destination, &self.dir));
-        remote.connect().await.with_context(|| format!("this computer cannot reach {name} ({})", host.destination))?;
+        if let Err(e) = remote.connect().await {
+            // Out of reach, the host's daemon cannot be asked whether it has
+            // the sessions of a hand-over that was begun: they stay held.
+            return Err(e.context(format!("this computer cannot reach {name} ({})", host.destination)));
+        }
         let base = Place { machine: Machine::Remote(remote), dir: remote::data_dir(&host.home) };
-        let binary = installable(&base.machine, &name).await?;
+        let binary = match installable(&base.machine, &name).await {
+            Ok(binary) => binary,
+            Err(e) => {
+                *unfit = true;
+                self.give_back(&host).await;
+                return Err(e);
+            }
+        };
 
         // Nothing is shown before this: a host that cannot have a daemon is tried again quietly.
-        self.set_step(host_id, "Putting its sessions to sleep");
+        self.set_step(host_id, "Letting go of its sessions");
         self.own_json("host_hold", json!({ "host": host_id })).await?;
         let token = new_id();
-        if let Err(e) = self.hand_over(&host, &base, &binary, &token, &state["settings"]).await {
-            moving::unstage(&base, &token).await;
-            let _ = self.own_json("host_release", json!({ "host": host_id })).await;
-            return Err(e);
+        match self.hand_over(&host, &base, &binary, &token, &state["settings"]).await {
+            Ok(()) => {}
+            Err(Undone::Back(e)) => {
+                moving::unstage(&base, &token).await;
+                let _ = self.own_json("host_release", json!({ "host": host_id })).await;
+                return Err(e);
+            }
+            Err(Undone::Open(e)) => {
+                return Err(e.context(format!("the hand-over to {name} is finished once its daemon answers again")));
+            }
         }
 
         // The host keeps its own sessions now: show them from its daemon.
@@ -778,7 +826,17 @@ impl Backend {
     /// Put the daemon on the host, start it, and hand it what this computer
     /// keeps for the host. `settings` are this computer's, which a daemon
     /// that starts from nothing takes on.
-    async fn hand_over(&self, host: &Host, base: &Place, binary: &Path, token: &str, settings: &Value) -> Result<()> {
+    async fn hand_over(&self, host: &Host, base: &Place, binary: &Path, token: &str, settings: &Value) -> Result<(), Undone> {
+        let (fresh, link) = self.start_daemon(host, base, binary, settings).await.map_err(Undone::Back)?;
+        let given = self.give(host, base, &link, token, fresh).await;
+        link.close();
+        given
+    }
+
+    /// Put the daemon on the host where it is not, and start it. Returns
+    /// whether it started from nothing, and a connection to it that the
+    /// window hears nothing of.
+    async fn start_daemon(&self, host: &Host, base: &Place, binary: &Path, settings: &Value) -> Result<(bool, Arc<Link>)> {
         let name = &host.name;
         if !base.machine.exists(&bin_on(&base.dir)).await {
             self.set_step(&host.id, &format!("Installing Oak's daemon on {name}"));
@@ -805,39 +863,49 @@ impl Backend {
             moving::stop(base).await?;
             link = Link::open(via(host, &self.dir), &whose(host), quiet);
         }
-        let given = self.give(host, base, &link, token, fresh).await;
-        link.close();
-        given
+        if let Err(e) = link.wait_up().await {
+            link.close();
+            bail!("the daemon did not start on {name}: {e}");
+        }
+        Ok((fresh, link))
     }
 
     /// Copy what this computer keeps for the host into its daemon's staging,
     /// have the daemon take it in, and only then let go of it here.
-    async fn give(&self, host: &Host, base: &Place, link: &Link, token: &str, fresh: bool) -> Result<()> {
+    async fn give(&self, host: &Host, base: &Place, link: &Link, token: &str, fresh: bool) -> Result<(), Undone> {
         let name = &host.name;
-        link.wait_up().await.map_err(|e| anyhow!("the daemon did not start on {name}: {e}"))?;
-        let part = self.own_json("host_part", json!({ "host": host.id })).await?;
+        let part = self.own_json("host_part", json!({ "host": host.id })).await.map_err(Undone::Back)?;
         let files: Vec<String> = serde_json::from_value(part["files"].clone()).unwrap_or_default();
         let has = |key: &str| part["state"][key].as_array().is_some_and(|list| !list.is_empty());
         if has("projects") || has("clients") || !files.is_empty() {
             self.set_step(&host.id, &format!("Copying its sessions, logs and brains to {name}"));
-            let written = [
-                ("state.json", serde_json::to_vec_pretty(&part["state"])?),
-                ("brain/paths.json", serde_json::to_vec_pretty(&part["brain_paths"])?),
-                ("client-info.json", serde_json::to_vec(&part["client_info"])?),
-                ("client-usage.json", serde_json::to_vec(&part["client_usage"])?),
-            ];
-            let from = Place { machine: Machine::Local, dir: self.dir.clone() };
-            moving::stage(&from, base, token, &files, &written).await?;
-            link.call_json("daemon_absorb", json!({ "from": token }))
-                .await
-                .map_err(|e| anyhow!("the daemon on {name} did not take its sessions in: {e}"))?;
+            let staged = async {
+                let written = [
+                    ("state.json", serde_json::to_vec_pretty(&part["state"])?),
+                    ("brain/paths.json", serde_json::to_vec_pretty(&part["brain_paths"])?),
+                    ("client-info.json", serde_json::to_vec(&part["client_info"])?),
+                    ("client-usage.json", serde_json::to_vec(&part["client_usage"])?),
+                ];
+                let from = Place { machine: Machine::Local, dir: self.dir.clone() };
+                moving::stage(&from, base, token, &files, &written).await
+            };
+            staged.await.map_err(Undone::Back)?;
+            match link.ask("daemon_absorb", json!({ "from": token })).await {
+                Ok(Ok(_)) => {}
+                // It said no, having attached to none of the harnesses.
+                Ok(Err(said)) => return Err(Undone::Back(anyhow!("the daemon on {name} did not take its sessions in: {said}"))),
+                Err(lost) if !lost.sent => return Err(Undone::Back(anyhow!(lost.why))),
+                // It may be looking after them by now.
+                Err(lost) => return Err(Undone::Open(anyhow!(lost.why))),
+            }
         }
         // A daemon that started from nothing takes the default picked for the host here.
         if let (true, Some(picked)) = (fresh, part["state"]["default_client_id"].as_str()) {
             let _ = link.call_json("set_default_client", json!({ "id": picked })).await;
         }
         self.set_step(&host.id, "Finishing");
-        self.own_json("host_cede", json!({ "host": host.id })).await?;
+        // The sessions are the daemon's now, whatever happens here.
+        self.own_json("host_cede", json!({ "host": host.id })).await.map_err(Undone::Open)?;
         Ok(())
     }
 
@@ -960,6 +1028,7 @@ mod tests {
             created_at: 1,
             default_client_id: None,
             daemon: true,
+            ceding: false,
         };
         assert_eq!(whose(&host), "the daemon on big box");
         // A test instance's own place for Oak's data on hosts would change both paths.

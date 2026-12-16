@@ -477,9 +477,14 @@ mod tests {
         let mut app = Client::connect(&socket).await;
         assert!(app.next().await.get("hello").is_some());
 
-        // Held, the host's sessions take no changes, while this computer's own go on.
+        // Held, the host's sessions take no changes, while this computer's own go on. The hold
+        // is noted in the state, and holding again, as an app that was restarted does, is no error.
         assert_eq!(app.call(1, "host_hold", json!({ "host": "server" })).await["ok"], Value::Null);
-        assert!(app.call(2, "host_hold", json!({ "host": "server" })).await["err"].as_str().unwrap().contains("already"));
+        assert!(std::fs::read_to_string(ours.join("state.json")).unwrap().contains("\"ceding\": true"));
+        assert_eq!(app.call(2, "host_hold", json!({ "host": "server" })).await["ok"], Value::Null);
+        // A harness of the host's that is running: how far this computer got with it.
+        std::fs::create_dir_all(ours.join("runs")).unwrap();
+        std::fs::write(ours.join("runs/t1.json"), "{\"dir\": \"/nonexistent/oak-run\", \"kind\": \"claude\", \"offset\": 7}").unwrap();
         let refused = app.call(3, "rename_session", json!({ "id": "t1", "title": "lost" })).await;
         assert!(refused["err"].as_str().unwrap().contains("own daemon"), "{refused}");
         assert!(app.call(4, "add_project", json!({ "path": "/tmp", "hostId": "server" })).await["err"].is_string());
@@ -490,7 +495,7 @@ mod tests {
         let part = app.call(7, "host_part", json!({ "host": "server" })).await["ok"].clone();
         let mut files: Vec<String> = serde_json::from_value(part["files"].clone()).unwrap();
         files.sort();
-        assert_eq!(files, ["artifacts/t1", "brain/app.jsonl", "sessions/t1.jsonl"]);
+        assert_eq!(files, ["artifacts/t1", "brain/app.jsonl", "runs/t1.json", "sessions/t1.jsonl"]);
         assert_eq!(part["brain_paths"], json!({ "/home/jb/app": "app" }));
         assert_eq!(part["client_info"], json!({ "server-claude": { "models": [] } }));
         assert_eq!(part["state"]["here"]["id"], "server");
@@ -536,9 +541,19 @@ mod tests {
             assert!(store.client("server-claude").is_some_and(|c| c.host_id.is_none() && c.name == "Claude"));
             assert!(store.data.hosts.is_empty());
         }
-        assert_eq!(std::fs::read_to_string(theirs.join("sessions/t1.jsonl")).unwrap(), "{\"seq\":2}\n");
+        assert!(std::fs::read_to_string(theirs.join("sessions/t1.jsonl")).unwrap().starts_with("{\"seq\":2}\n"));
         assert_eq!(std::fs::read_to_string(theirs.join("artifacts/t1/plan.md")).unwrap(), "# plan");
         assert!(theirs.join("brain/app.jsonl").exists());
+        // It took the note of the running harness and went to attach where the computer left
+        // off. This one is not there, so it reads as ended, which the conversation then says.
+        for _ in 0..100 {
+            if !theirs.join("runs/t1.json").exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(!theirs.join("runs/t1.json").exists());
+        assert!(std::fs::read_to_string(theirs.join("sessions/t1.jsonl")).unwrap().contains("\"exited\""));
         let paths: std::collections::HashMap<String, String> =
             serde_json::from_str(&std::fs::read_to_string(theirs.join("brain/paths.json")).unwrap()).unwrap();
         assert_eq!(paths["/home/jb/app"], "app");
@@ -554,9 +569,10 @@ mod tests {
             assert!(store.session("t1").is_none() && store.session("s1").is_some());
             assert!(store.project("app").is_none() && store.project("home-server").is_none() && store.project("home").is_some());
             assert!(store.client("server-claude").is_none() && store.client("claude").is_some());
-            assert!(store.host("server").is_some_and(|h| h.daemon));
+            assert!(store.host("server").is_some_and(|h| h.daemon && !h.ceding));
         }
         assert!(!ours.join("sessions/t1.jsonl").exists() && ours.join("sessions/s1.jsonl").exists());
+        assert!(!ours.join("runs/t1.json").exists());
         assert!(!ours.join("artifacts/t1").exists() && !ours.join("brain/app.jsonl").exists());
         let aside = std::fs::read_dir(ours.join(crate::handover::ASIDE)).unwrap().flatten().next().unwrap().path();
         assert_eq!(std::fs::read_to_string(aside.join("sessions/t1.jsonl")).unwrap(), "{\"seq\":2}\n");
@@ -591,8 +607,40 @@ mod tests {
         assert_eq!(app.call(5, "rename_project", json!({ "id": "app", "name": "renamed" })).await["ok"], Value::Null);
         let store = daemon.core.hub.store.lock().unwrap();
         assert_eq!(store.project("app").unwrap().name, "renamed");
-        assert!(store.session("t1").is_some() && !store.host("server").unwrap().daemon);
+        assert!(store.session("t1").is_some());
+        assert!(store.host("server").is_some_and(|h| !h.daemon && !h.ceding));
         drop(store);
+        assert!(!std::fs::read_to_string(dir.join("state.json")).unwrap().contains("ceding"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_hand_over_an_app_stopped_in_the_middle_of_is_still_under_way() {
+        // The state as an app left it: the host held, and a note of a harness it had let go of.
+        let dir = scratch();
+        let mut state = desktop();
+        state["hosts"][0]["ceding"] = json!(true);
+        std::fs::write(dir.join("state.json"), state.to_string()).unwrap();
+        std::fs::create_dir_all(dir.join("runs")).unwrap();
+        std::fs::write(dir.join("runs/t1.json"), "{\"dir\": \"/nonexistent/oak-run\", \"kind\": \"claude\", \"offset\": 7}").unwrap();
+        let (daemon, socket) = serve(&dir);
+        let mut app = Client::connect(&socket).await;
+        assert!(app.next().await.get("hello").is_some());
+        // The next daemon does not attach to that harness, which the host's own daemon may have
+        // by now, and still takes no changes for the host.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(dir.join("runs/t1.json").exists());
+        assert!(!daemon.core.hub.statuses().contains_key("t1"));
+        assert!(app.call(1, "send_message", json!({ "id": "t1", "text": "go" })).await["err"].as_str().unwrap().contains("own daemon"));
+        // The hand-over goes on from where it was: held again, listed with the note, and let go of.
+        assert_eq!(app.call(2, "host_hold", json!({ "host": "server" })).await["ok"], Value::Null);
+        let part = app.call(3, "host_part", json!({ "host": "server" })).await["ok"].clone();
+        assert!(part["files"].as_array().unwrap().iter().any(|f| f == "runs/t1.json"), "{part}");
+        assert_eq!(app.call(4, "host_cede", json!({ "host": "server" })).await["ok"], Value::Null);
+        let store = daemon.core.hub.store.lock().unwrap();
+        assert!(store.session("t1").is_none() && store.host("server").is_some_and(|h| h.daemon && !h.ceding));
+        drop(store);
+        assert!(!dir.join("runs/t1.json").exists());
         let _ = std::fs::remove_dir_all(dir);
     }
 }

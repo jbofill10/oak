@@ -29,6 +29,8 @@ export interface Host {
    * this computer over ssh.
    */
   daemon?: boolean;
+  /** Its sessions are being handed to its own daemon: until that is done, they take no changes here. */
+  ceding?: boolean;
 }
 
 /** A folder in a directory listing. */
@@ -332,6 +334,8 @@ export interface DaemonStatus {
   failed: Record<string, string>;
   /** The processor of the daemon this app can install on a host, if it has one. */
   installable: string | null;
+  /** The app gives hosts their daemons by itself; else a host gets one from its row under Settings > Hosts. */
+  automatic: boolean;
   /** The host that is being given its daemon, or whose daemon is being updated, and what that is doing now. */
   busy: { host: string; step: string } | null;
 }

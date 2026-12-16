@@ -48,6 +48,13 @@ pub struct LinkState {
 
 type Answer = Result<Reply, String>;
 
+/// A call the daemon did not answer. When it was `sent`, the daemon may
+/// have acted on it all the same.
+pub struct Unanswered {
+    pub sent: bool,
+    pub why: String,
+}
+
 pub struct Link {
     via: Via,
     /// Which daemon this is, as a sentence names it: "the daemon on server".
@@ -58,7 +65,7 @@ pub struct Link {
     /// Counts connections, so that a call knows whether its own is still up.
     connections: AtomicU64,
     /// Calls waiting for their answer, by id.
-    pending: Mutex<HashMap<u64, oneshot::Sender<Answer>>>,
+    pending: Mutex<HashMap<u64, oneshot::Sender<Result<Answer, String>>>>,
     next: AtomicU64,
     state: watch::Sender<LinkState>,
     closed: AtomicBool,
@@ -123,11 +130,19 @@ impl Link {
 
     /// Run one command on the daemon and wait for its answer.
     pub async fn call(&self, cmd: &str, args: Value) -> Answer {
+        self.ask(cmd, args).await.unwrap_or_else(|lost| Err(lost.why))
+    }
+
+    /// Run one command on the daemon and wait for its answer, telling a
+    /// daemon that said no from one that was not heard from: a call that left
+    /// and got no answer may have been acted on.
+    pub async fn ask(&self, cmd: &str, args: Value) -> Result<Answer, Unanswered> {
+        let unsent = |why: String| Unanswered { sent: false, why };
         if self.closed.load(Ordering::SeqCst) {
-            return Err("the app left this daemon".into());
+            return Err(unsent("the app left this daemon".into()));
         }
-        self.wait_up().await?;
-        let (connection, tx) = self.tx.lock().unwrap().clone().ok_or_else(|| self.why_down())?;
+        self.wait_up().await.map_err(unsent)?;
+        let (connection, tx) = self.tx.lock().unwrap().clone().ok_or_else(|| unsent(self.why_down()))?;
         let id = self.next.fetch_add(1, Ordering::SeqCst);
         let (done, answer) = oneshot::channel();
         self.pending.lock().unwrap().insert(id, done);
@@ -137,9 +152,13 @@ impl Link {
         let line = json!({ "id": id, "cmd": cmd, "args": args }).to_string();
         if !same || tx.send(line).is_err() {
             self.pending.lock().unwrap().remove(&id);
-            return Err(self.why_down());
+            return Err(unsent(self.why_down()));
         }
-        answer.await.unwrap_or_else(|_| Err(format!("lost the connection to {}", self.whose)))
+        let lost = |why: String| Unanswered { sent: true, why };
+        match answer.await {
+            Ok(heard) => heard.map_err(lost),
+            Err(_) => Err(lost(format!("lost the connection to {}", self.whose))),
+        }
     }
 
     /// A call that answers a value.
@@ -308,7 +327,7 @@ impl Link {
                 Ok(Reply::Json(message.get("ok").cloned().unwrap_or(Value::Null)))
             };
             if let Some(done) = self.pending.lock().unwrap().remove(&id) {
-                let _ = done.send(reply);
+                let _ = done.send(Ok(reply));
             }
         }
         writer.abort();

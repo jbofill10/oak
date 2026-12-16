@@ -247,11 +247,17 @@ function HostDaemonLine({ host }: { host: Host }) {
     return (
       <div className="client-detail host-daemon">
         <span>
-          Its sessions run from this computer, which has to be on with Oak open for them to be looked after.
-          {why ? ` It has no daemon of its own yet: ${why}.` : ' With a daemon of its own they carry on without it.'}
+          {host.ceding
+            ? 'Its sessions are being handed to its own daemon, and take no changes until that is done.'
+            : 'Its sessions run from this computer, which has to be on with Oak open for them to be looked after.'}
+          {why
+            ? ` It has no daemon of its own yet: ${why}.`
+            : daemon?.automatic
+              ? ' Oak is giving it a daemon of its own.'
+              : ' With a daemon of its own they carry on without it.'}
         </span>
         <button type="button" className="btn" disabled={asked || !!daemon?.busy} onClick={(e) => run(e, api.daemonAdopt(host.id))}>
-          {asked ? 'Setting it up…' : 'Give it its own daemon'}
+          {asked ? 'Setting it up…' : daemon?.automatic ? 'Try now' : 'Give it its own daemon'}
         </button>
       </div>
     );

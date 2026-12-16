@@ -51,6 +51,12 @@ pub struct Host {
     /// them, only how the host is reached.
     #[serde(default)]
     pub daemon: bool,
+    /// The host's sessions are being handed to its own daemon: this one has
+    /// let go of their harnesses and attaches to none until that is finished
+    /// or given up. Kept, so that an app that stops in between finishes it
+    /// rather than attach to harnesses the host's daemon may have by then.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ceding: bool,
 }
 
 /// The machine the daemon keeping this state runs on, when that is a host:
@@ -925,7 +931,7 @@ mod tests {
 
     #[test]
     fn a_host_offers_its_own_clients() {
-        let host = Host { id: "server".into(), name: "server".into(), destination: "me@server".into(), home: "/home/me".into(), uid: Some(1000), created_at: 1, default_client_id: None, daemon: false };
+        let host = Host { id: "server".into(), name: "server".into(), destination: "me@server".into(), home: "/home/me".into(), uid: Some(1000), created_at: 1, default_client_id: None, daemon: false, ceding: false };
         let configs = vec!["/home/me/.claude-work".to_string(), "/home/me/.notclaude".to_string()];
         let clients = clients_from(Some(&host), true, &configs, true);
         let seen: Vec<(&str, &str, Option<&str>)> = clients.iter().map(|c| (c.id.as_str(), c.name.as_str(), c.host_id.as_deref())).collect();
@@ -982,7 +988,7 @@ mod tests {
         }))
         .unwrap();
         let mut store = Store { dir: PathBuf::from("/nowhere"), data };
-        let host = Host { id: "server".into(), name: "server".into(), destination: "server".into(), home: "/home/jb".into(), uid: None, created_at: 1, default_client_id: None, daemon: false };
+        let host = Host { id: "server".into(), name: "server".into(), destination: "server".into(), home: "/home/jb".into(), uid: None, created_at: 1, default_client_id: None, daemon: false, ceding: false };
         assert!(store.home_on(&host));
         assert!(!store.home_on(&host));
         let order: Vec<(&str, &str, Option<&str>)> =

@@ -162,17 +162,25 @@ impl Data {
         }
 
         for mut session in other.sessions {
-            if self.sessions.iter().any(|s| s.id == session.id) {
-                continue;
-            }
             // A session of no project has nowhere to be listed.
             let Some(project) = done.projects.get(&session.project_id) else { continue };
             session.project_id = project.clone();
             if let Some(client) = done.clients.get(&session.client_id) {
                 session.client_id = client.clone();
             }
-            done.sessions.push(session.id.clone());
-            self.sessions.push(session);
+            match self.sessions.iter_mut().find(|s| s.id == session.id) {
+                // The same conversation, taken in before: a hand-over that is tried
+                // again brings its record as whoever ran it since left it.
+                Some(known) => {
+                    if session.updated_at > known.updated_at {
+                        *known = session;
+                    }
+                }
+                None => {
+                    done.sessions.push(session.id.clone());
+                    self.sessions.push(session);
+                }
+            }
         }
         done
     }
@@ -187,6 +195,22 @@ pub fn plain_name(name: &str) -> bool {
 /// already or nothing was staged. Returns whether it moved.
 pub fn bring(from: &Path, to: &Path) -> std::io::Result<bool> {
     if !from.exists() || to.exists() {
+        return Ok(false);
+    }
+    if let Some(parent) = to.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::rename(from, to)?;
+    Ok(true)
+}
+
+/// Move a staged conversation log into place, also over one that is there
+/// when the staged one holds more: logs only grow, so the longer of two is
+/// the later, as when a hand-over that failed half way is tried again after
+/// the conversation went on. Returns whether it moved.
+pub fn bring_longer(from: &Path, to: &Path) -> std::io::Result<bool> {
+    let Ok(staged) = std::fs::metadata(from) else { return Ok(false) };
+    if std::fs::metadata(to).is_ok_and(|here| here.len() >= staged.len()) {
         return Ok(false);
     }
     if let Some(parent) = to.parent() {
@@ -295,13 +319,14 @@ mod tests {
         assert_eq!(app.session_order, ["s1", "t1"]);
         assert_eq!(data.projects.iter().find(|p| p.id == notes).unwrap().host_id.as_deref(), Some("laptop"));
 
-        // Sessions keep their ids and follow their projects and clients; one already here stays as it is.
+        // Sessions keep their ids and follow their projects and clients; one already here is
+        // not counted again, and takes the later of the two records.
         assert_eq!(done.sessions, ["t1", "t2", "t3"]);
         let session = |id: &str| data.sessions.iter().find(|s| s.id == id).unwrap();
         assert_eq!((session("t1").project_id.as_str(), session("t1").client_id.as_str()), ("app1", "server-work"));
         assert_eq!((session("t2").project_id.as_str(), session("t2").client_id.as_str()), (notes.as_str(), "claude-2"));
         assert_eq!(session("t3").project_id, "home-laptop");
-        assert_eq!(session("s1").title, "one");
+        assert_eq!((session("s1").title.as_str(), session("s1").project_id.as_str()), ("one again", "app1"));
 
         // Taken in again, nothing comes.
         let again = data.absorb(joining());
@@ -350,6 +375,18 @@ mod tests {
         assert!(!bring(&dir.join("staged/none.jsonl"), &dir.join("sessions/none.jsonl")).unwrap());
         assert_eq!(std::fs::read_to_string(dir.join("sessions/a.jsonl")).unwrap(), "theirs");
         assert_eq!(std::fs::read_to_string(dir.join("sessions/b.jsonl")).unwrap(), "ours");
+        // A log is taken over one that is there only when it holds more.
+        std::fs::write(dir.join("staged/b.jsonl"), "theirs, and what came after").unwrap();
+        std::fs::write(dir.join("staged/c.jsonl"), "old").unwrap();
+        std::fs::write(dir.join("sessions/c.jsonl"), "older and longer").unwrap();
+        std::fs::write(dir.join("staged/d.jsonl"), "new here").unwrap();
+        assert!(bring_longer(&dir.join("staged/b.jsonl"), &dir.join("sessions/b.jsonl")).unwrap());
+        assert!(!bring_longer(&dir.join("staged/c.jsonl"), &dir.join("sessions/c.jsonl")).unwrap());
+        assert!(bring_longer(&dir.join("staged/d.jsonl"), &dir.join("sessions/d.jsonl")).unwrap());
+        assert!(!bring_longer(&dir.join("staged/none.jsonl"), &dir.join("sessions/none.jsonl")).unwrap());
+        assert_eq!(std::fs::read_to_string(dir.join("sessions/b.jsonl")).unwrap(), "theirs, and what came after");
+        assert_eq!(std::fs::read_to_string(dir.join("sessions/c.jsonl")).unwrap(), "older and longer");
+        assert_eq!(std::fs::read_to_string(dir.join("sessions/d.jsonl")).unwrap(), "new here");
         assert!(plain_name("a1b2") && plain_name("home-server") && !plain_name("../x") && !plain_name("a/b") && !plain_name(""));
         let _ = std::fs::remove_dir_all(dir);
     }

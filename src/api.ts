@@ -158,7 +158,7 @@ export const api = {
   daemonStatus: () => invoke<DaemonStatus>('daemon_status'),
   /**
    * Give a host its own daemon and hand it the host's sessions, so that they carry on while this
-   * computer is off.
+   * computer is off. Where Oak does this by itself, this asks for it now.
    */
   daemonAdopt: (host: string) => invoke<void>('daemon_adopt', { host }),
   /** Install this app's daemon on a host that has one, and restart it there. */
